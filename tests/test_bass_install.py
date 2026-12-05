@@ -13,7 +13,7 @@ import tools_logic as logic
 
 class BassInstallTests(unittest.TestCase):
     def test_official_packages_extract_only_matching_dlls_and_notices(self):
-        def download(url, target, timeout):
+        def download(url, target, timeout, **kwargs):
             self.assertTrue(url.startswith("https://www.un4seen.com/files/"))
             name = url.rsplit("/", 1)[-1].removesuffix("24.zip")
             with zipfile.ZipFile(target, "w") as archive:

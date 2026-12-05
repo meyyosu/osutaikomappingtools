@@ -96,7 +96,8 @@ class TimingRetimeTests(unittest.TestCase):
                 self.assertTrue(frame.resnap_equalise_var.get())
                 frame.require_map = lambda: True
                 frame.app = SimpleNamespace(get_diff_files=lambda: (folder, [path.name]))
-                frame.diff_list = SimpleNamespace(selected=lambda: [path.name])
+                frame.diff_list = SimpleNamespace(
+                    selected=lambda: [path.name], vars={path.name: Value(True)})
                 frame._capture_state = lambda: ((False,),)
                 frame._initial_state = ()
                 frame.apply_btn = Mock()
