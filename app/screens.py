@@ -6,6 +6,7 @@ One Frame subclass per sidebar tool, matching the wireframes.
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -457,6 +458,11 @@ def _ask_choice_dialog(parent, title: str, message: str, options: list) -> str:
     returns `options[-1][1]` (every caller puts "cancel" last, matching
     how a dismissed dialog should always read as "cancel")."""
     cancel_value = options[-1][1]
+    existing = getattr(parent, "_choice_dialog_win", None)
+    if existing is not None and existing.winfo_exists():
+        existing.lift()
+        existing.focus_force()
+        return cancel_value
     result = {"choice": cancel_value}
     WRAP = 360
     top = parent.winfo_toplevel()
@@ -476,6 +482,7 @@ def _ask_choice_dialog(parent, title: str, message: str, options: list) -> str:
         previously_focused = None
 
     win = tk.Toplevel(parent)
+    parent._choice_dialog_win = win
     win.withdraw()
     win.overrideredirect(True)
     win.configure(bg=FRONT_CARD_BG, highlightthickness=1, highlightbackground=FRONT_BORDER)
@@ -516,6 +523,7 @@ def _ask_choice_dialog(parent, title: str, message: str, options: list) -> str:
     win.focus_force()
     win.grab_set()
     parent.wait_window(win)
+    parent._choice_dialog_win = None
     top.focus_force()
     if previously_focused is not None:
         try:
@@ -525,9 +533,10 @@ def _ask_choice_dialog(parent, title: str, message: str, options: list) -> str:
     return result["choice"]
 
 
-def _confirm_partial_diff_apply(parent, diff_list, change):
+def _confirm_partial_diff_apply(parent, diff_list, change, unchecked=None):
     """Confirm an operation that leaves unchecked difficulties out of sync."""
-    unchecked = [label for label, var in diff_list.vars.items() if not var.get()]
+    if unchecked is None:
+        unchecked = [label for label, var in diff_list.vars.items() if not var.get()]
     if not unchecked:
         return True
     existing = getattr(parent, "_partial_diff_warning_win", None)
@@ -543,6 +552,7 @@ def _confirm_partial_diff_apply(parent, diff_list, change):
         "volume": " will not be applied and may cause volume inconsistency between difficulties.",
         "video": " will not be applied video change and may cause video not to appear in those difficulties.",
         "audio": " will not be applied audio's silence change and may cause desync in those difficulties.",
+        "background": "'s background might not appear correctly if left unchecked.",
     }
     top = parent.winfo_toplevel()
     previous_focus = top.focus_get()
@@ -4015,14 +4025,50 @@ class OffsetShifterFrame(BaseToolFrame):
         def work(cancel_event):
             if install_first:
                 logic.install_ffmpeg_suite_bundled()
-            if cancel_event.is_set():
-                return
-            if gain:
-                logic.adjust_audio_volume(folder, gain)
-            if add_silence:
-                logic.apply_offset(folder, targets, 0, True, silence_ms=duration)
+            logic.check_job_cancelled()
+            # Work on private copies throughout both encode phases. Commit
+            # only in the main-thread success callback, so a Cancel click
+            # cannot race with replacements or leave half of this job applied.
+            stage = tempfile.TemporaryDirectory(prefix=".audio_settings_", dir=folder)
+            try:
+                audio = logic.get_audio_filename(folder)
+                if not audio:
+                    raise RuntimeError("No audio file found for this map.")
+                for name in [audio] + osu_parser.list_difficulty_files(folder):
+                    logic.check_job_cancelled()
+                    dest = os.path.join(stage.name, name)
+                    if os.path.commonpath([os.path.abspath(stage.name), os.path.abspath(dest)]) != os.path.abspath(stage.name):
+                        raise ValueError("Audio and difficulty files must be inside the map folder.")
+                    os.makedirs(os.path.dirname(dest), exist_ok=True)
+                    shutil.copy2(os.path.join(folder, name), dest)
+                if gain:
+                    logic.adjust_audio_volume(stage.name, gain)
+                logic.check_job_cancelled()
+                if add_silence:
+                    logic.apply_offset(stage.name, targets, 0, True, silence_ms=duration)
+                logic.check_job_cancelled()
+                return stage, audio
+            except BaseException:
+                stage.cleanup()
+                raise
 
-        def finish(_result):
+        def discard(result):
+            if result is not None:
+                result[0].cleanup()
+
+        def finish(result):
+            stage, audio = result
+            try:
+                logic._replace_locked_safe(os.path.join(stage.name, audio), os.path.join(folder, audio))
+                if add_silence:
+                    for name in targets:
+                        path = os.path.join(folder, name)
+                        osu_parser.Beatmap(os.path.join(stage.name, name)).save(path)
+            except Exception as exc:
+                _show_alert(self, "Error", str(exc))
+                return
+            finally:
+                stage.cleanup()
             messages = []
             if add_silence:
                 messages.append(f"Added {duration} ms of silence; shifted {len(targets)} difficulties.")
@@ -4033,7 +4079,8 @@ class OffsetShifterFrame(BaseToolFrame):
 
         self.app.run_cancellable_job(
             "Installing audio tools..." if install_first else "Processing audio...",
-            work, on_success=finish, on_error=lambda err: _show_alert(self, "Error", err))
+            work, on_success=finish, on_error=lambda err: _show_alert(self, "Error", err),
+            on_discard=discard)
 
     def apply_reencode(self):
         bitrate = int(self.reencode_bitrate_var.get())
@@ -7241,6 +7288,28 @@ class BgOffsetShifterFrame(BaseToolFrame):
             return
         self._upscale_cfg_win = Waifu2xConfigWindow(self, self.app)
 
+    def _choose_bg_output(self, folder, source, output):
+        """Resolve a conversion collision before any image is changed."""
+        if (os.path.normcase(os.path.abspath(os.path.join(folder, source))) ==
+                os.path.normcase(os.path.abspath(os.path.join(folder, output)))
+                or not os.path.exists(os.path.join(folder, output))):
+            return output, False
+        base, ext = os.path.splitext(output)
+        alternate = base + "_alt" + ext
+        number = 2
+        while os.path.exists(os.path.join(folder, alternate)):
+            alternate = f"{base}_alt{number}{ext}"
+            number += 1
+        choice = _ask_choice_dialog(
+            self, "Background file already exists",
+            f'"{output}" already exists in this map folder. '
+            "Rename the converted background or overwrite the existing image?",
+            [(f"Rename to {alternate}", "rename"),
+             (f"Overwrite {output}", "overwrite"), ("Go back", "cancel")])
+        if choice == "cancel":
+            return None
+        return (alternate, False) if choice == "rename" else (output, True)
+
     def apply(self):
         if not self.require_map():
             return
@@ -7259,31 +7328,69 @@ class BgOffsetShifterFrame(BaseToolFrame):
             _show_alert(self, "Invalid value", "Offset must be a number.")
             return
         convert_jpg = self.convert_jpg_var.get()
+        upscale_cfg = dict(self.app.waifu2x_config) if self.upscale_bg_var.get() else None
+        upscale_output, overwrite_upscale = None, False
+        jpg_filename, overwrite_jpg = None, False
+        try:
+            if convert_jpg and bg.lower().endswith(".png"):
+                # Only warn about unchecked diffs that actually use this PNG.
+                source = os.path.normcase(os.path.abspath(os.path.join(folder, bg)))
+                unchecked = []
+                for label, var in self.diff_list.vars.items():
+                    if var.get():
+                        continue
+                    bm = osu_parser.Beatmap(os.path.join(folder, self.diff_list.label_to_file[label]))
+                    referenced = bm.get_background_filename()
+                    if referenced and os.path.normcase(os.path.abspath(os.path.join(folder, referenced))) == source:
+                        unchecked.append(label)
+                if not _confirm_partial_diff_apply(self, self.diff_list, "background", unchecked):
+                    return
+
+            conversion_source = bg
+            if upscale_cfg is not None:
+                ext = ".png" if str(upscale_cfg.get("format")).lower() == "png" else ".jpg"
+                choice = self._choose_bg_output(folder, bg, os.path.splitext(bg)[0] + ext)
+                if choice is None:
+                    return
+                upscale_output, overwrite_upscale = choice
+                conversion_source = upscale_output
+            if convert_jpg and conversion_source.lower().endswith(".png"):
+                choice = self._choose_bg_output(
+                    folder, conversion_source, os.path.splitext(conversion_source)[0] + ".jpg")
+                if choice is None:
+                    return
+                jpg_filename, overwrite_jpg = choice
+        except Exception as e:
+            _show_alert(self, "Error", str(e))
+            return
 
         if self.upscale_bg_var.get():
-            self._apply_with_upscale(folder, targets, bg, offset, convert_jpg)
+            self._apply_with_upscale(folder, targets, bg, offset, convert_jpg,
+                                     upscale_cfg, upscale_output, overwrite_upscale,
+                                     jpg_filename, overwrite_jpg)
             return
         if self.downscale_bg_var.get():
-            self._apply_with_downscale(folder, targets, bg, offset, convert_jpg)
+            self._apply_with_downscale(folder, targets, bg, offset, convert_jpg,
+                                       jpg_filename, overwrite_jpg)
             return
 
         try:
-            final_name = logic.apply_bg_offset(folder, targets, bg, offset, convert_jpg)
+            final_name = logic.apply_bg_offset(folder, targets, bg, offset, convert_jpg,
+                                               jpg_filename, overwrite_jpg)
         except Exception as e:
             _show_alert(self, "Error", str(e))
             return
         self.notify_done(f"Background updated ({final_name}) and applied to {len(targets)} difficulty file(s).")
         self.refresh()
 
-    def _apply_with_upscale(self, folder, targets, bg, offset, convert_jpg):
+    def _apply_with_upscale(self, folder, targets, bg, offset, convert_jpg,
+                            cfg, output_filename, overwrite_output, jpg_filename, overwrite_jpg):
         install_first = False
         if not logic.waifu2x_available():
             choice = _ask_waifu2x_required_choice(self)
             if choice == "cancel":
                 return
             install_first = True  # only "install" remains as a non-cancel choice
-
-        cfg = dict(self.app.waifu2x_config)
 
         def work(cancel_event):
             if install_first:
@@ -7292,10 +7399,12 @@ class BgOffsetShifterFrame(BaseToolFrame):
                     return None
                 self.after(0, lambda: self.notify_done("waifu2x installed — continuing."))
             upscaled = logic.upscale_bg_image(folder, bg, cfg.get("model"), cfg.get("scale"),
-                                               cfg.get("format"), cfg.get("denoise"))
+                                               cfg.get("format"), cfg.get("denoise"),
+                                               output_filename, overwrite_output)
             if cancel_event.is_set():
                 return None
-            return logic.apply_bg_offset(folder, targets, upscaled, offset, convert_jpg)
+            return logic.apply_bg_offset(folder, targets, upscaled, offset, convert_jpg,
+                                          jpg_filename, overwrite_jpg)
 
         def on_success(result):
             if result is None:
@@ -7312,12 +7421,14 @@ class BgOffsetShifterFrame(BaseToolFrame):
         self.app.run_cancellable_job(busy_msg, work, on_success=on_success, on_error=on_error,
                                       cancelled_toast="Upscale Cancelled!")
 
-    def _apply_with_downscale(self, folder, targets, bg, offset, convert_jpg):
+    def _apply_with_downscale(self, folder, targets, bg, offset, convert_jpg,
+                              jpg_filename, overwrite_jpg):
         def work(cancel_event):
             downscaled, changed = logic.downscale_bg_image(folder, bg)
             if cancel_event.is_set():
                 return None
-            final_name = logic.apply_bg_offset(folder, targets, downscaled, offset, convert_jpg)
+            final_name = logic.apply_bg_offset(folder, targets, downscaled, offset, convert_jpg,
+                                               jpg_filename, overwrite_jpg)
             return final_name, changed
 
         def on_success(result):

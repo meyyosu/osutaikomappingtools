@@ -23,6 +23,7 @@ import uuid
 import urllib.error
 import urllib.request
 import zipfile
+from bisect import bisect_right
 from typing import List, Optional
 
 import osu_parser
@@ -78,7 +79,9 @@ def report_job_status(message):
 
 
 def _run_ffmpeg(cmd: List[str], timeout: int = 600):
-    if getattr(_job_progress, "callback", None) is None:
+    check_job_cancelled()
+    cancel_event = getattr(_job_progress, "cancel_event", None)
+    if getattr(_job_progress, "callback", None) is None and cancel_event is None:
         subprocess.run(cmd, check=True, capture_output=True, timeout=timeout,
                        creationflags=_SUBPROCESS_FLAGS)
         return
@@ -106,6 +109,17 @@ def _run_ffmpeg(cmd: List[str], timeout: int = 600):
             timer = threading.Timer(timeout, kill_on_timeout)
             timer.daemon = True
             timer.start()
+            # Read-loop cancellation alone cannot stop an encoder that has
+            # stalled without writing progress. Watch the event independently.
+            stopped = threading.Event()
+            def watch_cancel():
+                while not stopped.wait(0.05):
+                    if cancel_event is not None and cancel_event.is_set():
+                        if proc.poll() is None:
+                            proc.kill()
+                        return
+            watcher = threading.Thread(target=watch_cancel, daemon=True)
+            watcher.start()
             try:
                 for line in proc.stdout:
                     if duration and line.startswith(b"out_time_us="):
@@ -115,8 +129,11 @@ def _run_ffmpeg(cmd: List[str], timeout: int = 600):
                             pass
                 proc.wait()
             finally:
+                stopped.set()
+                watcher.join()
                 timer.cancel()
                 report_job_progress(None)
+            check_job_cancelled()
             errors.seek(0)
             detail = errors.read()
             if expired.is_set():
@@ -558,21 +575,6 @@ def _effective_state_at(time: float, timing_points: List[TimingPoint]):
     return (latest.sample_set, latest.sample_index, latest.volume, latest.effects)
 
 
-def _volume_changing_greens(points: List[TimingPoint]) -> List[TimingPoint]:
-    """Returns only the green lines whose volume actually differs from
-    whatever volume was already in effect immediately before them (red or
-    green) — i.e. the lines that represent a genuine volume change, not
-    every green line regardless of whether it changes anything."""
-    ordered = sorted(points, key=lambda t: t.time)
-    result = []
-    last_volume = None
-    for tp in ordered:
-        if tp.uninherited == 0 and (last_volume is None or tp.volume != last_volume):
-            result.append(tp)
-        last_volume = tp.volume
-    return result
-
-
 def _kiai_changing_greens(points: List[TimingPoint]) -> List[TimingPoint]:
     """Returns only the green lines where the kiai bit (effects & 1)
     actually toggles compared to whatever was in effect immediately before
@@ -589,45 +591,54 @@ def _kiai_changing_greens(points: List[TimingPoint]) -> List[TimingPoint]:
 
 
 def copy_volumes(folder: str, source_diff: str, target_diffs: List[str]):
+    """Copy the source volume timeline, inserting missing transitions only."""
     src = Beatmap(os.path.join(folder, source_diff))
-    src_points = sorted(src.timing_points, key=lambda t: t.time)
-    src_greens = _volume_changing_greens(src_points)
+    if not src.timing_points:
+        return
+
+    # Match the timestamps written by Beatmap.save(). At a shared timestamp,
+    # the last point in file order supplies the effective volume (including
+    # a green line overriding a red line). Both line types can change volume.
+    source_volumes = {}
+    for tp in sorted(src.timing_points, key=lambda t: t.time):
+        source_volumes[stable_round(tp.time)] = tp.volume
+    source_times = sorted(source_volumes)
+    volumes = [source_volumes[t] for t in source_times]
+    changes = []
+    previous_volume = 100  # osu!'s volume before any timing point
+    for t, volume in zip(source_times, volumes):
+        if volume != previous_volume:
+            changes.append((t, volume))
+        previous_volume = volume
 
     for fname in target_diffs:
         path = os.path.join(folder, fname)
         bm = Beatmap(path)
+        target_points = sorted(bm.timing_points, key=lambda t: t.time)
+        target_times = [stable_round(tp.time) for tp in target_points]
 
-        # Update volume on whichever of the target's own timing points is
-        # closest to each source timing point (existing behaviour).
-        for tp in bm.timing_points:
-            match = _closest_timing_point(tp.time, src_points)
-            if match is not None:
-                tp.volume = match.volume
+        # A target point must never pick up a future source volume.
+        for tp in target_points:
+            index = bisect_right(source_times, stable_round(tp.time)) - 1
+            tp.volume = volumes[index] if index >= 0 else 100
 
-        # Add a new green line for any source volume-changing green line
-        # whose timestamp has no counterpart at all in the target —
-        # otherwise a volume change that only exists as a standalone green
-        # line in the source (with nothing at that time in the target) was
-        # silently dropped instead of being reproduced. Only genuinely
-        # volume-changing lines are considered — a green line in the source
-        # that doesn't actually change the volume from what came before it
-        # has nothing worth copying. The new line's beatLength preserves
-        # whatever scroll velocity is already in effect in the target at
-        # that point, so this only ever changes volume/sampleset, never SV.
-        existing_times = {round(tp.time) for tp in bm.timing_points}
-        for src_tp in src_greens:
-            t = round(src_tp.time)
+        # Reproduce every missing transition at its actual time, preserving
+        # all other target state. A red line resets inherited SV to 1x.
+        existing_times = set(target_times)
+        for t, volume in changes:
             if t in existing_times:
                 continue
+            index = bisect_right(target_times, t) - 1
+            prior = target_points[index] if index >= 0 else None
             new_tp = TimingPoint(
                 time=float(t),
-                beat_length=_effective_beat_length_at(t, bm.timing_points),
-                meter=4,
-                sample_set=src_tp.sample_set,
-                sample_index=src_tp.sample_index,
-                volume=src_tp.volume,
+                beat_length=prior.beat_length if prior is not None and prior.uninherited == 0 else -100.0,
+                meter=prior.meter if prior is not None else 4,
+                sample_set=prior.sample_set if prior is not None else 1,
+                sample_index=prior.sample_index if prior is not None else 0,
+                volume=volume,
                 uninherited=0,
-                effects=0,
+                effects=prior.effects if prior is not None else 0,
             )
             bm.timing_points.append(new_tp)
             existing_times.add(t)
@@ -1377,6 +1388,7 @@ def adjust_audio_volume(folder: str, gain_db: float) -> str:
         if bitrate and ext.lower() in (".mp3", ".ogg", ".oga", ".m4a", ".aac", ".opus", ".wma"):
             cmd += ["-b:a", f"{bitrate}k"]
         _run_ffmpeg(cmd + [tmp])
+        check_job_cancelled()
         _replace_locked_safe(tmp, src)
     except subprocess.CalledProcessError as exc:
         detail = exc.stderr or "FFmpeg could not process this audio file."
@@ -1570,19 +1582,25 @@ def render_bg_preview(image_path: str, offset_y: int,
 
 
 def apply_bg_offset(folder: str, diff_files: List[str], bg_file: str, new_offset: int,
-                     convert_to_jpg: bool):
+                     convert_to_jpg: bool, jpg_filename=None, overwrite_jpg=False):
     """Writes the y offset directly into each selected diff's background
     event line (x stays 0) — no image pixels are touched for the offset
-    itself. Optionally converts .png -> .jpg (a plain re-save, no crop)."""
+    itself. Optionally converts .png -> .jpg (a plain re-save, no crop).
+    jpg_filename selects a renamed output; replacing an existing JPG
+    requires overwrite_jpg=True after the UI obtains consent."""
     folder = os.path.abspath(folder)
     src_path = os.path.join(folder, bg_file)
 
     final_name = bg_file
     if convert_to_jpg and bg_file.lower().endswith(".png"):
         from PIL import Image
-        img = Image.open(src_path).convert("RGB")
-        final_name = os.path.splitext(bg_file)[0] + ".jpg"
-        img.save(os.path.join(folder, final_name), "JPEG", quality=95)
+        final_name = jpg_filename or os.path.splitext(bg_file)[0] + ".jpg"
+        # Exclusive creation prevents silent overwrites, including a file
+        # created after the UI's collision check. Overwrite requires consent.
+        with Image.open(src_path) as source:
+            img = source.convert("RGB")
+        with open(os.path.join(folder, final_name), "wb" if overwrite_jpg else "xb") as output:
+            img.save(output, "JPEG", quality=95)
         if os.path.abspath(os.path.join(folder, final_name)) != os.path.abspath(src_path):
             try:
                 os.remove(src_path)
@@ -1841,14 +1859,16 @@ def _run_waifu2x(cmd, cwd, timeout=1800):
 
 
 def upscale_bg_image(folder: str, bg_file: str, model: str, scale_opt: str,
-                      out_format: str, denoise) -> str:
+                      out_format: str, denoise, output_filename=None, overwrite_output=False) -> str:
     """Upscales the map folder's background image in place with
     waifu2x-ncnn-vulkan and returns the resulting filename (the base name
     with a `.jpg`/`.png` extension per `out_format`; the original file is
     removed if the extension changed). waifu2x only upscales by powers of
     2, so for "3x" or an "RC compliance" target that isn't an exact power
     of 2, the power-of-2 result is Lanczos-downscaled to the exact target
-    afterwards. Raises RuntimeError with a user-facing message on failure."""
+    afterwards. output_filename selects a renamed output; replacing a
+    different existing file requires overwrite_output=True after consent.
+    Raises RuntimeError with a user-facing message on failure."""
     from PIL import Image
 
     check_job_cancelled()
@@ -1934,15 +1954,19 @@ def upscale_bg_image(folder: str, bg_file: str, model: str, scale_opt: str,
                     resized.save(tmp_out)
 
         check_job_cancelled()
-        final_name = base + ext
+        final_name = output_filename or base + ext
         final_path = os.path.join(folder, final_name)
-        if os.path.abspath(final_path) != os.path.abspath(src_path) and os.path.exists(src_path):
+        if (os.path.normcase(os.path.abspath(final_path)) != os.path.normcase(os.path.abspath(src_path))
+                and os.path.exists(final_path) and not overwrite_output):
+            raise FileExistsError(f"Background image {final_name} already exists.")
+        os.replace(tmp_out, final_path)
+        tmp_out = None
+        if (os.path.normcase(os.path.abspath(final_path)) != os.path.normcase(os.path.abspath(src_path))
+                and os.path.exists(src_path)):
             try:
                 os.remove(src_path)
             except OSError:
                 pass
-        os.replace(tmp_out, final_path)
-        tmp_out = None
         return final_name
     finally:
         if tmp_out and os.path.exists(tmp_out):

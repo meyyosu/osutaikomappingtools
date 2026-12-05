@@ -61,7 +61,7 @@ def _relaunch_process():
                  # root window could otherwise get stuck on
 
 APP_TITLE = "osu!taiko Mapping Tools"
-APP_VERSION = "2.02"
+APP_VERSION = "2.03"
 UPDATE_REPO = "meyyosu/osutaikomappingtools"
 UPDATE_API_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 
@@ -969,25 +969,21 @@ class App(tk.Tk):
 
     def run_cancellable_job(self, busy_msg: str, work_fn, on_success=None, on_error=None,
                              on_cancel=None, cancelled_toast: str = "Cancelled!",
-                             on_progress=None):
+                             on_progress=None, on_discard=None):
         """Runs `work_fn(cancel_event)` on a worker thread under the shared
         busy overlay with a Cancel button — the common shape behind every
         "install ffmpeg/mpv" and long-running ffmpeg-encode flow in this
         app (first-time setup, Settings, Add Silence, Audio Re-encode,
         the Taiko Video Resizer, the video preview's mpv install).
 
-        Clicking Cancel *always* gives the user their UI back immediately
-        — overlay hidden, a red/white toast shown — even though most of
-        these underlying operations (a winget install, an ffmpeg
-        subprocess call) can't actually be killed mid-flight without
-        risking a corrupted partial install/output. `work_fn` gets
-        `cancel_event` so operations that *can* check it cheaply between
-        steps (e.g. bailing out before starting a second phase) still do,
-        but nothing here forcibly terminates a subprocess. The worker
+        Clicking Cancel gives the user their UI back immediately.
+        `work_fn` gets `cancel_event`; cancellable encoders stop their
+        subprocess and discard temporary output. The worker
         thread's own eventual result is silently ignored if the job was
         already cancelled — `on_success`/`on_error` never fire for a
         cancelled job, so this can't pop a second, contradictory dialog
-        on top of the cancellation toast already shown.
+        on top of the cancellation toast already shown. `on_discard`,
+        if supplied, releases a cancelled worker's returned resources.
 
         `work_fn(cancel_event)` should return a value (passed to
         `on_success`) on success, or raise (str(exception) passed to
@@ -1046,6 +1042,8 @@ class App(tk.Tk):
             def finish():
                 state["finished"] = True
                 if state["cancelled"]:
+                    if on_discard is not None:
+                        on_discard(result)
                     return
                 if (err_msg is None and self._busy_depth == 1 and
                         self._busy_win is progress_win and progress_win is not None):
