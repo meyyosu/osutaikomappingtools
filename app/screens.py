@@ -525,6 +525,85 @@ def _ask_choice_dialog(parent, title: str, message: str, options: list) -> str:
     return result["choice"]
 
 
+def _confirm_partial_diff_apply(parent, diff_list, change):
+    """Confirm an operation that leaves unchecked difficulties out of sync."""
+    unchecked = [label for label, var in diff_list.vars.items() if not var.get()]
+    if not unchecked:
+        return True
+    existing = getattr(parent, "_partial_diff_warning_win", None)
+    if existing is not None and existing.winfo_exists():
+        existing.lift()
+        existing.focus_force()
+        return False
+
+    messages = {
+        "metadata": " will not be applied metadata change and may cause the mapset's metadata to be out of sync.",
+        "timing": " will not be applied timing change and may cause the mapset's timing to be out of sync.",
+        "kiai": " will not be applied and may cause kiai inconsistency between difficulties.",
+        "volume": " will not be applied and may cause volume inconsistency between difficulties.",
+        "video": " will not be applied video change and may cause video not to appear in those difficulties.",
+        "audio": " will not be applied audio's silence change and may cause desync in those difficulties.",
+    }
+    top = parent.winfo_toplevel()
+    previous_focus = top.focus_get()
+    result = False
+    win = tk.Toplevel(parent)
+    parent._partial_diff_warning_win = win
+    win.withdraw()
+    win.title("Unchecked difficulties")
+    win.configure(bg=FRONT_CARD_BG)
+    win.resizable(False, False)
+
+    def choose(proceed=False):
+        nonlocal result
+        result = proceed
+        win.destroy()
+
+    tk.Label(win, text="Unchecked difficulties", bg=FRONT_CARD_BG, fg=FRONT_TEXT,
+             font=("Segoe UI", 14, "bold")).pack(anchor="w", padx=24, pady=(20, 16))
+    body = tk.Frame(win, bg=FRONT_CARD_BG)
+    body.pack(fill="x", padx=24)
+    message = tk.Text(body, width=64, height=3, wrap="word", font=("Segoe UI", 11),
+                      bg=FRONT_CARD_BG, fg=FRONT_TEXT, relief="flat", bd=0,
+                      highlightthickness=0, takefocus=0, cursor="arrow")
+    message.pack(side="left", fill="both", expand=True)
+    message.tag_configure("diffs", font=("Segoe UI", 11, "bold"))
+    message.insert("end", ", ".join(unchecked), "diffs")
+    message.insert("end", messages[change] + " Are you sure you want to proceed?")
+    message.configure(state="disabled")
+    win.update_idletasks()
+    lines = message.count("1.0", "end", "displaylines")[0]
+    message.configure(height=min(12, max(3, lines)))
+    if lines > 12:
+        scrollbar = AutoHideScrollbar(body, orient="vertical", command=message.yview)
+        scrollbar.pack(side="right", fill="y")
+        message.configure(yscrollcommand=scrollbar.set)
+
+    buttons = tk.Frame(win, bg=FRONT_CARD_BG)
+    buttons.pack(fill="x", padx=24, pady=(20, 20))
+    _make_accent_button(buttons, "Go back", choose).pack(side="right")
+    _make_ghost_button(buttons, "Proceed anyway", lambda: choose(True),
+                       bg=FRONT_CARD_BG, fg=FRONT_TEXT).pack(side="right", padx=(0, 10))
+    win.protocol("WM_DELETE_WINDOW", choose)
+    win.bind("<Escape>", lambda _e: choose())
+    win.bind("<Return>", lambda _e: choose())
+    win.transient(top)
+    _position_over_window(win, parent)
+    win.deiconify()
+    win.lift()
+    win.focus_force()
+    win.grab_set()
+    parent.wait_window(win)
+    parent._partial_diff_warning_win = None
+    top.focus_force()
+    if previous_focus is not None:
+        try:
+            previous_focus.focus_set()
+        except tk.TclError:
+            pass
+    return result
+
+
 def _ask_silence_quality_choice(parent) -> str:
     """Shown when Add Silence is checked but ffmpeg and/or ffprobe aren't
     resolvable (see `logic.audio_tools_fully_available`). Returns
@@ -3028,6 +3107,8 @@ class MetadataManagerFrame(BaseToolFrame):
         tags_raw = self.tags_text.get("1.0", "end").strip()
         meta["Tags"] = " ".join(tags_raw.split())
         meta["PreviewTime"] = self.preview_point.get()
+        if not _confirm_partial_diff_apply(self, self.diff_list, "metadata"):
+            return
         logic.apply_metadata_to_diffs(folder, targets, meta)
         self.notify_done(f"Metadata applied to {len(targets)} difficulty file(s).")
 
@@ -3128,6 +3209,8 @@ class CopySection(ttk.Frame):
             return
         if not targets:
             _show_alert(self, "Nothing selected", "Tick at least one difficulty.")
+            return
+        if not _confirm_partial_diff_apply(self, self.diff_list, self.noun.lower()):
             return
         self.copy_func(folder, source, targets)
         self.owner.notify_done(f"{self.noun} copied from {source_label} to {len(targets)} difficulty file(s).")
@@ -3911,6 +3994,8 @@ class OffsetShifterFrame(BaseToolFrame):
         duration = int(float(self.silence_duration_var.get())) if self.custom_silence_var.get() else 1000
         if not add_silence and gain == 0:
             _show_alert(self, "No change", "Select Add silence or set a non-zero audio gain.")
+            return
+        if add_silence and not _confirm_partial_diff_apply(self, self.diff_list, "audio"):
             return
 
         install_first = False
@@ -4811,6 +4896,7 @@ class TimingEditorFrame(BaseToolFrame):
 
     def on_hidden(self):
         self._cancel_table_animation()
+        self._cancel_table_redraw()
         self._stop_audio()
         for seq in ("<space>", "<Control-z>", "<Control-Z>", "<Control-y>",
                      "<Control-Y>", "<Delete>", "<Left>", "<Right>"):
@@ -4870,6 +4956,7 @@ class TimingEditorFrame(BaseToolFrame):
 
     def _load_map(self):
         self._cancel_table_animation()
+        self._cancel_table_redraw()
         folder, diffs = self.app.get_diff_files()
         src = diffs[0] if diffs else None
         key = (folder, src)
@@ -5119,8 +5206,6 @@ class TimingEditorFrame(BaseToolFrame):
         done = abs(remaining) <= 1.0
         position = target if done else current + remaining * (1.0 - math.exp(-dt / 0.045))
         self.table_canvas.yview_moveto(position / total)
-        # Queue before pumping Windows paint events: a re-entrant wheel event
-        # must see the existing job instead of starting a second animation.
         if done:
             self._table_scroll_target = None
         else:
@@ -5137,40 +5222,54 @@ class TimingEditorFrame(BaseToolFrame):
         self._flush_table_redraw()
 
     def _flush_table_redraw(self):
-        """Repaint the table straight after a scroll.
+        """Coalesce scroll requests into one repaint after widget placement.
 
-        Scrolling a tk.Canvas that holds embedded widgets (every row packs
-        ~9 native LightEntry/LightSpinner sub-widgets) is done on Windows by
-        bit-blitting the old pixels and redrawing only the freshly-exposed
-        strip — the moved child windows get left behind as ghosts / doubled
-        rows / blank rows, which is the 'tearing' the user sees.
-
-        The fix that actually works (verified by screenshotting a repro of
-        this exact table): a full `update()` on the canvas — NOT
-        `update_idletasks()`. The stale pixels are cleared by real
-        expose/paint messages for the embedded native Entry windows, which
-        only the full message pump services; the Tcl idle queue alone
-        leaves them (an earlier `update_idletasks()` attempt, with or
-        without a -scrollregion poke to force a full-area redraw, still
-        showed doubled/blank rows). Re-entrancy-guarded for a second wheel
-        notch landing while this update() is still draining events."""
-        # Mark a scroll in progress so per-row hover repainting holds off
-        # until it settles (see _row_hover); reset on a trailing timer.
+        Native Entry windows inside a canvas need a Windows paint pass as
+        well as Tk's idle layout pass. Do not use update(): it dispatches
+        wheel, edit and timer callbacks recursively in the middle of a frame.
+        """
         self._table_scrolling = True
         job = getattr(self, "_table_scroll_settle_job", None)
         if job is not None:
             self.after_cancel(job)
         self._table_scroll_settle_job = self.after(120, self._end_table_scroll)
 
-        if getattr(self, "_in_table_redraw", False):
-            return
-        self._in_table_redraw = True
+        if getattr(self, "_table_redraw_job", None) is None:
+            self._table_redraw_job = self.after_idle(self._redraw_table_viewports)
+
+    def _redraw_table_viewports(self):
+        # Keep the job marked pending during idle layout, which can itself
+        # trigger Configure callbacks. Only the visible viewports are painted;
+        # no row widgets are rebuilt and offscreen rows are clipped by Windows.
         try:
-            self.table_canvas.update()
+            self.table_canvas.update_idletasks()
+            if sys.platform == "win32":
+                redraw = getattr(self, "_table_native_redraw", None)
+                if redraw is None:
+                    import ctypes
+                    from ctypes import wintypes
+                    redraw = ctypes.WinDLL("user32").RedrawWindow
+                    redraw.argtypes = (wintypes.HWND, ctypes.c_void_p,
+                                       wintypes.HRGN, wintypes.UINT)
+                    redraw.restype = wintypes.BOOL
+                    self._table_native_redraw = redraw
+                # INVALIDATE | ERASE | ALLCHILDREN | UPDATENOW: repaint the
+                # canvas and its native children without pumping input/timers.
+                for canvas in (self.table_canvas, getattr(self, "hdr_canvas", None)):
+                    if canvas is not None and canvas.winfo_ismapped():
+                        redraw(canvas.winfo_id(), None, None, 0x0185)
         except tk.TclError:
-            pass
+            pass  # The tab/window may have been destroyed during idle layout.
         finally:
-            self._in_table_redraw = False
+            self._table_redraw_job = None
+
+    def _cancel_table_redraw(self):
+        for name in ("_table_redraw_job", "_table_scroll_settle_job"):
+            job = getattr(self, name, None)
+            if job is not None:
+                self.after_cancel(job)
+            setattr(self, name, None)
+        self._table_scrolling = False
 
     def _end_table_scroll(self):
         self._table_scroll_settle_job = None
@@ -6455,6 +6554,8 @@ class TimingEditorFrame(BaseToolFrame):
 
     def _on_playback_destroy(self, event):
         if event.widget is self:
+            self._cancel_table_animation()
+            self._cancel_table_redraw()
             self._stop_audio()
             self._rate_audio_cache.clear()
 
@@ -6699,6 +6800,7 @@ class TimingEditorFrame(BaseToolFrame):
         self.table_inner.update_idletasks()
         total = max(1, self.table_inner.winfo_height())
         self.table_canvas.yview_moveto(max(0.0, min(1.0, w.winfo_y() / total)))
+        self._flush_table_redraw()
 
     def _jump_to_row(self, row):
         """Double-click a row's Old offset → bring that red line onto the
@@ -6829,6 +6931,8 @@ class TimingEditorFrame(BaseToolFrame):
 
         resnap_equalise = bool(self.resnap_equalise_var.get())
 
+        if not _confirm_partial_diff_apply(self, self.diff_list, "timing"):
+            return
         self.apply_btn.configure(state="disabled")
         self.status_var.set("Retiming...")
 
@@ -6859,6 +6963,8 @@ class TimingEditorFrame(BaseToolFrame):
             return
         if delta == 0:
             _show_alert(self, "No change", "Change is 0 — nothing to apply.")
+            return
+        if not _confirm_partial_diff_apply(self, self.diff_list, "timing"):
             return
         self.apply_btn.configure(state="disabled")
         self.status_var.set("Shifting offset...")
@@ -7796,6 +7902,14 @@ class VideoOffsetShifterFrame(BaseToolFrame):
                       command=lambda: self._sync_video_option_state("sb"), bg=FRONT_BG).pack(side="left")
         info(sb_row, "Commonly used in hybrid mapsets.").pack(side="left", padx=(6, 0))
 
+        self.remove_audio_var = tk.BooleanVar(value=False)
+        remove_audio_row = tk.Frame(body, bg=FRONT_BG)
+        remove_audio_row.pack(fill="x", anchor="w", pady=(0, 12))
+        LightCheckbox(remove_audio_row, "Remove audio channel", self.remove_audio_var,
+                      bg=FRONT_BG).pack(side="left")
+        info(remove_audio_row, "Remove audio channel in video, even if it's silent.").pack(
+            side="left", padx=(6, 0))
+
         self.diff_list = DiffCheckList(body, app, light=True)
         self.diff_list.pack(fill="both", expand=True, pady=(0, 16))
 
@@ -7946,10 +8060,18 @@ class VideoOffsetShifterFrame(BaseToolFrame):
         video_file = self.video_var.get() or None
         wants_resize = self.resizer_var.get() and video_file
         wants_sb = self.sb_var.get() and video_file
+        wants_remove_audio = self.remove_audio_var.get() and video_file
 
+        if self.remove_audio_var.get() and not video_file:
+            _show_alert(self, "No video", "Pick a video file first.")
+            return
+
+        if self.resizer_var.get() and not _confirm_partial_diff_apply(self, self.diff_list, "video"):
+            return
         install_first = False
-        if wants_resize and not logic.ffmpeg_available():
-            choice = _ask_ffmpeg_required_choice(self, "The Taiko Video Resizer")
+        if (wants_resize or wants_remove_audio) and not logic.ffmpeg_available():
+            feature = "The Taiko Video Resizer" if wants_resize else "Remove audio channel"
+            choice = _ask_ffmpeg_required_choice(self, feature)
             if choice == "cancel":
                 return
             install_first = True  # only "install" remains as a non-cancel choice
@@ -7960,6 +8082,8 @@ class VideoOffsetShifterFrame(BaseToolFrame):
                 msg += f"\nResized video saved as {final_video}"
             if wants_sb:
                 msg += "\nTaiko Video SB Code written under the Video event."
+            if wants_remove_audio:
+                msg += "\nVideo audio channel removed."
             self.notify_done(msg)
             self.refresh()
 
@@ -7970,9 +8094,9 @@ class VideoOffsetShifterFrame(BaseToolFrame):
                 logic.apply_video_offset(folder, targets, final_video, delta)
             return final_video
 
-        need_busy = install_first or wants_resize
+        need_busy = install_first or wants_resize or wants_remove_audio
         if not need_busy:
-            # No ffmpeg install and no resize — just an .osu edit, nothing
+            # No media processing — just an .osu edit, nothing
             # worth a busy banner (let alone a Cancel button) over.
             def work():
                 try:
@@ -7995,6 +8119,8 @@ class VideoOffsetShifterFrame(BaseToolFrame):
             final_video = video_file
             if wants_resize:
                 final_video = logic.resize_taiko_video(folder, video_file, self.blur_var.get())
+            elif wants_remove_audio:
+                logic.remove_video_audio(folder, video_file)
             return apply_offset_step(final_video)
 
         busy_msg = ("Installing ffmpeg + ffprobe (may take a few minutes)... Please wait..."

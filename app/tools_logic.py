@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 import uuid
 import urllib.error
@@ -40,14 +41,17 @@ _job_progress = threading.local()
 
 
 @contextmanager
-def progress_reporting(callback):
+def progress_reporting(callback, cancel_event=None, status_callback=None):
     """Route measurable stage progress to this worker's UI-independent sink."""
-    previous = getattr(_job_progress, "callback", None)
+    previous = _job_progress.__dict__.copy()
     _job_progress.callback = callback
+    _job_progress.cancel_event = cancel_event
+    _job_progress.status_callback = status_callback
     try:
         yield
     finally:
-        _job_progress.callback = previous
+        _job_progress.__dict__.clear()
+        _job_progress.__dict__.update(previous)
 
 
 def report_job_progress(fraction):
@@ -55,6 +59,22 @@ def report_job_progress(fraction):
     callback = getattr(_job_progress, "callback", None)
     if callback is not None:
         callback(None if fraction is None else max(0.0, min(0.99, fraction)))
+
+
+class JobCancelled(RuntimeError):
+    """Cooperative cancellation of a worker's current resource operation."""
+
+
+def check_job_cancelled():
+    event = getattr(_job_progress, "cancel_event", None)
+    if event is not None and event.is_set():
+        raise JobCancelled("Installation cancelled")
+
+
+def report_job_status(message):
+    callback = getattr(_job_progress, "status_callback", None)
+    if callback is not None:
+        callback(message)
 
 
 def _run_ffmpeg(cmd: List[str], timeout: int = 600):
@@ -154,10 +174,13 @@ def install_bass_bundled() -> str:
         ("bassmix", "https://www.un4seen.com/files/bassmix24.zip"),
         ("bass_fx", "https://www.un4seen.com/files/z/0/bass_fx24.zip"),
     ):
+        check_job_cancelled()
+        report_job_status(f"Downloading BASS ({name})...")
         fd, archive_path = tempfile.mkstemp(suffix=".zip")
         os.close(fd)
         try:
-            _download_to_file(url, archive_path, timeout=60)
+            _download_to_file(url, archive_path, timeout=60, label=name)
+            check_job_cancelled()
             with zipfile.ZipFile(archive_path) as archive:
                 entries = {entry.lower(): entry for entry in archive.namelist()}
                 for entry, output in ((prefix + name + ".dll", name + ".dll"),
@@ -211,7 +234,8 @@ def _find_winget_ffmpeg_suite():
             ffprobe_hits[0] if ffprobe_hits else None)
 
 
-# The same stable URL winget's own Gyan.FFmpeg package pulls its build
+# The portable Windows download sources carry both ffmpeg and ffprobe.
+# The stable URL winget's own Gyan.FFmpeg package pulls its build
 # from — always resolves to a current Windows "essentials" build (which
 # includes ffmpeg.exe/ffprobe.exe/ffplay.exe). Used as a direct-download
 # fallback when winget itself isn't available at all, since the earlier
@@ -223,12 +247,13 @@ def _find_winget_ffmpeg_suite():
 # point, an ordinary transient overload, nothing wrong with the URL
 # itself) shouldn't leave this feature dead in the water.
 FFMPEG_DIRECT_DOWNLOAD_URLS = [
-    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
     "https://github.com/BtbN/FFmpeg-Builds/releases/latest/download/ffmpeg-master-latest-win64-gpl.zip",
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip",
 ]
 
 
-def _download_to_file(url: str, dest_path: str, timeout: int = 60, max_hops: int = 4):
+def _download_to_file(url: str, dest_path: str, timeout: int = 60, max_hops: int = 4,
+                      max_duration: float = 300, min_speed: int = 0, label: str = "resource"):
     """GETs `url` into `dest_path`, following not just real HTTP redirects
     (which `urlopen` already does on its own) but also "meta refresh" HTML
     redirect pages — confirmed for real during development that
@@ -240,10 +265,23 @@ def _download_to_file(url: str, dest_path: str, timeout: int = 60, max_hops: int
     `max_hops` times, or `OSError`/`urllib.error.URLError` on a genuine
     network failure — left to the caller, which already wraps its own
     zip-extraction logic in a broader try/except covering both."""
+    started = time.monotonic()
+    last_status = started
+
+    def check_deadline():
+        check_job_cancelled()
+        if time.monotonic() - started >= max_duration:
+            raise RuntimeError(f"Download from {url} exceeded {max_duration:g} seconds. Please try again.")
+
     for _ in range(max_hops):
+        check_deadline()
+        report_job_status(f"Connecting to download {label}...")
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            first = resp.read(4096)
+        with urllib.request.urlopen(req, timeout=min(timeout, 15)) as resp:
+            # read1 returns available bytes instead of waiting to fill a chunk.
+            read = getattr(resp, "read1", resp.read)
+            first = read(4096)
+            check_deadline()
             looks_html = (first.lstrip()[:15].lower().startswith(b"<!doctype html")
                           or first.lstrip()[:5].lower().startswith(b"<html"))
             if looks_html:
@@ -262,11 +300,29 @@ def _download_to_file(url: str, dest_path: str, timeout: int = 60, max_hops: int
                     total = 0
                 downloaded = len(first)
                 report_job_progress(downloaded / total if total > 0 else None)
-                while chunk := resp.read(1 << 16):
+                while True:
+                    check_deadline()
+                    chunk = read(1 << 16)
+                    check_deadline()
+                    if not chunk:
+                        break
                     f.write(chunk)
                     downloaded += len(chunk)
+                    now = time.monotonic()
+                    elapsed = max(0.001, now - started)
+                    speed = downloaded / elapsed
+                    if min_speed and elapsed >= 15 and speed < min_speed:
+                        raise RuntimeError(f"Download source is too slow ({speed / 1024:.0f} KB/s): {url}")
+                    if now - last_status >= 0.5:
+                        size = f"{downloaded / 1048576:.1f}"
+                        if total > 0:
+                            size += f" / {total / 1048576:.1f}"
+                        report_job_status(f"Downloading {label}: {size} MB ({speed / 1024:.0f} KB/s)")
+                        last_status = now
                     if total > 0:
                         report_job_progress(downloaded / total)
+            if total > 0 and downloaded != total:
+                raise RuntimeError(f"Incomplete download from {url}: received {downloaded} of {total} bytes.")
             report_job_progress(None)
             return
     raise RuntimeError(f"Too many redirect hops downloading {url}.")
@@ -291,8 +347,10 @@ def _download_and_extract_ffmpeg_zip_from(url: str, dest_dir: str,
     try:
         fd, tmp_zip = tempfile.mkstemp(suffix=".zip")
         os.close(fd)
-        _download_to_file(url, tmp_zip, timeout=60)
+        _download_to_file(url, tmp_zip, timeout=60, min_speed=128 * 1024, label="FFmpeg")
 
+        check_job_cancelled()
+        report_job_status("Extracting downloaded files...")
         with zipfile.ZipFile(tmp_zip) as zf:
             wanted = {"ffmpeg.exe": None, "ffprobe.exe": None}
             for name in zf.namelist():
@@ -323,10 +381,15 @@ def _download_and_extract_ffmpeg_zip(dest_dir: str, need_ffmpeg: bool = True, ne
     plus a pointer to the manual-download page) only if every source
     fails."""
     last_error = None
-    for url in FFMPEG_DIRECT_DOWNLOAD_URLS:
+    for index, url in enumerate(FFMPEG_DIRECT_DOWNLOAD_URLS):
+        check_job_cancelled()
+        if index:
+            report_job_status("Trying another FFmpeg download source...")
         try:
             _download_and_extract_ffmpeg_zip_from(url, dest_dir, need_ffmpeg, need_ffprobe)
             return
+        except JobCancelled:
+            raise
         except RuntimeError as e:
             last_error = e
     raise RuntimeError(f"{last_error} Install FFmpeg manually from "
@@ -339,19 +402,16 @@ def install_ffmpeg_suite_bundled(need_ffmpeg: bool = True, need_ffprobe: bool = 
     quality regardless of what (if anything) is installed system-wide.
     `need_ffmpeg`/`need_ffprobe` let a caller that already has one of the
     two (checked via `ffmpeg_available()`/`ffprobe_available()`) ask for
-    only the specific binary that's actually missing — the winget/direct
+    only the specific binary that's actually missing — the direct
     download source always carries both regardless (there's no way to fetch
     "just ffprobe" from either), but the final copy step only overwrites
     the bundled dir with whichever one(s) were actually requested, so an
     already-good bundled copy of the other isn't needlessly re-copied.
-    Meant to run on a worker thread — this blocks for as long as the
-    winget install / direct download takes. If everything needed is
-    already resolvable via PATH (a prior separate install), just copies it
-    in, no install needed. Prefers winget when it's available (it's what
-    manages the install afterward, e.g. for updates); falls back to
-    downloading the build directly (`_download_and_extract_ffmpeg_zip`)
-    when winget isn't present at all, so this doesn't just give up and
-    tell the user to sort it out by hand. Raises RuntimeError with a
+    Meant to run on a worker thread — this blocks during the download.
+    If everything needed is already resolvable via PATH (a prior separate install), just copies it
+    in, no install needed. Also reuses existing winget package files when
+    PATH is stale. Otherwise downloads a portable build directly, avoiding
+    a silent package-manager installation. Raises RuntimeError with a
     user-facing message on failure."""
     if os.name != "nt":
         raise RuntimeError("Automatic install is only wired up for Windows. On macOS: "
@@ -366,36 +426,22 @@ def install_ffmpeg_suite_bundled(need_ffmpeg: bool = True, need_ffprobe: bool = 
         return (not need_ffmpeg or src_ffmpeg) and (not need_ffprobe or src_ffprobe)
 
     if not have_needed():
-        if shutil.which("winget") is not None:
-            try:
-                subprocess.run(
-                    ["winget", "install", "-e", "--id", "Gyan.FFmpeg",
-                     "--accept-package-agreements", "--accept-source-agreements", "--silent"],
-                    check=True, capture_output=True, timeout=600, creationflags=_SUBPROCESS_FLAGS,
-                )
-            except subprocess.CalledProcessError as e:
-                detail = e.stderr.decode("utf-8", "ignore").strip()[:300] if e.stderr else str(e)
-                raise RuntimeError(f"winget install failed: {detail}")
-            except subprocess.SubprocessError as e:
-                raise RuntimeError(f"winget install failed: {e}")
-            src_ffmpeg = shutil.which("ffmpeg") or src_ffmpeg
-            src_ffprobe = shutil.which("ffprobe") or src_ffprobe
-            if not have_needed():
-                found_ffmpeg, found_ffprobe = _find_winget_ffmpeg_suite()
-                src_ffmpeg = src_ffmpeg or found_ffmpeg
-                src_ffprobe = src_ffprobe or found_ffprobe
-
-        if not have_needed():
-            # No winget, or winget somehow didn't yield what's needed —
-            # get a known-good build directly instead of giving up. The
-            # zip always contains both binaries; only the ones actually
-            # requested get written into dest_dir.
-            _download_and_extract_ffmpeg_zip(dest_dir, need_ffmpeg, need_ffprobe)
-            return dest_dir
+        # Reuse a prior winget install even when this process has a stale PATH.
+        found_ffmpeg, found_ffprobe = _find_winget_ffmpeg_suite()
+        src_ffmpeg = src_ffmpeg or found_ffmpeg
+        src_ffprobe = src_ffprobe or found_ffprobe
+    if not have_needed():
+        # Installing through winget can silently block for ten minutes before
+        # any other resource starts. Fetch the portable suite directly instead.
+        report_job_status("Downloading FFmpeg + ffprobe...")
+        _download_and_extract_ffmpeg_zip(dest_dir, need_ffmpeg, need_ffprobe)
+        return dest_dir
 
     for need, src in ((need_ffmpeg, src_ffmpeg), (need_ffprobe, src_ffprobe)):
         if need and src:
-            shutil.copy2(src, os.path.join(dest_dir, os.path.basename(src)))
+            target = os.path.join(dest_dir, os.path.basename(src))
+            if os.path.normcase(os.path.abspath(src)) != os.path.normcase(os.path.abspath(target)):
+                shutil.copy2(src, target)
     return dest_dir
 
 
@@ -442,13 +488,15 @@ def install_mpv_bundled(force_bundle=False) -> str:
     try:
         with tempfile.TemporaryDirectory() as tmp:
             archive = os.path.join(tmp, "mpv.7z")
-            _download_to_file(_find_mpv_archive_url(), archive, timeout=120)
+            _download_to_file(_find_mpv_archive_url(), archive, timeout=120, label="mpv")
             # Official reduced 7-Zip extractor supports the BCJ2 filter used by
             # libmpv builds; Python's py7zr and Windows tar do not.
             extractor = os.path.join(tmp, "7zr.exe")
             _download_to_file("https://www.7-zip.org/a/7zr.exe", extractor, timeout=60)
             stage = os.path.join(tmp, "extracted")
             os.makedirs(stage)
+            check_job_cancelled()
+            report_job_status("Extracting mpv video playback...")
             subprocess.run([extractor, "e", archive, "-o" + stage, "-y", "*.dll"],
                            check=True, capture_output=True, timeout=120,
                            creationflags=_SUBPROCESS_FLAGS)
@@ -1679,8 +1727,10 @@ def _download_and_extract_waifu2x_zip(dest_dir: str):
     try:
         fd, tmp_zip = tempfile.mkstemp(suffix=".zip")
         os.close(fd)
-        _download_to_file(url, tmp_zip, timeout=120)
+        _download_to_file(url, tmp_zip, timeout=120, label="waifu2x")
 
+        check_job_cancelled()
+        report_job_status("Extracting downloaded files...")
         with zipfile.ZipFile(tmp_zip) as zf:
             names = zf.namelist()
             exe_entries = [n for n in names
@@ -1694,6 +1744,7 @@ def _download_and_extract_waifu2x_zip(dest_dir: str):
 
             os.makedirs(dest_dir, exist_ok=True)
             for n in names:
+                check_job_cancelled()
                 nn = n.replace("\\", "/")
                 if nn.endswith("/"):
                     continue
@@ -1761,6 +1812,34 @@ def compute_bg_upscale_target(w: int, h: int, scale_opt: str) -> "tuple[int, int
     return max(1, round(w * height_factor)), RC_MAX_BG_H
 
 
+def _run_waifu2x(cmd, cwd, timeout=1800):
+    """Stop the upscaler promptly when the busy banner cancels this job."""
+    check_job_cancelled()
+    deadline = time.monotonic() + timeout
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          creationflags=_SUBPROCESS_FLAGS, cwd=cwd) as proc:
+        try:
+            while True:
+                check_job_cancelled()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(cmd, timeout)
+                try:
+                    stdout, stderr = proc.communicate(timeout=min(0.1, remaining))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            check_job_cancelled()
+            if proc.returncode:
+                raise subprocess.CalledProcessError(proc.returncode, cmd,
+                                                    output=stdout, stderr=stderr)
+        finally:
+            # Reap the process before the caller removes its partial output.
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate()
+
+
 def upscale_bg_image(folder: str, bg_file: str, model: str, scale_opt: str,
                       out_format: str, denoise) -> str:
     """Upscales the map folder's background image in place with
@@ -1772,6 +1851,7 @@ def upscale_bg_image(folder: str, bg_file: str, model: str, scale_opt: str,
     afterwards. Raises RuntimeError with a user-facing message on failure."""
     from PIL import Image
 
+    check_job_cancelled()
     exe = resolve_waifu2x_exe()
     if not exe:
         raise RuntimeError("waifu2x-ncnn-vulkan was not found.")
@@ -1824,8 +1904,7 @@ def upscale_bg_image(folder: str, bg_file: str, model: str, scale_opt: str,
             if os.path.isdir(model_path):
                 cmd += ["-m", model_path]
             try:
-                subprocess.run(cmd, check=True, capture_output=True, timeout=1800,
-                                creationflags=_SUBPROCESS_FLAGS, cwd=exe_dir)
+                _run_waifu2x(cmd, cwd=exe_dir)
             except subprocess.CalledProcessError as e:
                 detail = ""
                 for stream in (e.stderr, e.stdout):
@@ -1840,6 +1919,7 @@ def upscale_bg_image(folder: str, bg_file: str, model: str, scale_opt: str,
             if not os.path.isfile(tmp_out) or os.path.getsize(tmp_out) == 0:
                 raise RuntimeError("waifu2x finished without creating a valid output image.")
 
+        check_job_cancelled()
         # waifu2x only scales by powers of 2. Resize its result to the exact
         # aspect-preserving target afterward.
         if tw >= 1 and th >= 1:
@@ -1853,6 +1933,7 @@ def upscale_bg_image(folder: str, bg_file: str, model: str, scale_opt: str,
                 else:
                     resized.save(tmp_out)
 
+        check_job_cancelled()
         final_name = base + ext
         final_path = os.path.join(folder, final_name)
         if os.path.abspath(final_path) != os.path.abspath(src_path) and os.path.exists(src_path):
@@ -2000,6 +2081,27 @@ def _encode_taiko_video_two_pass(base_cmd: List[str], encoder_args: List[str], e
                 os.remove(leftover)
             except OSError:
                 pass
+
+
+def remove_video_audio(folder: str, video_file: str) -> str:
+    """Remove every audio stream in place without re-encoding the video.
+
+    Write a temporary file in the same container first so a failed remux
+    leaves the selected video intact. Silent audio streams are removed too.
+    """
+    if not ffmpeg_available():
+        raise RuntimeError("ffmpeg is required to remove video audio.")
+    src = os.path.join(folder, video_file)
+    base, ext = os.path.splitext(src)
+    tmp = f"{base}.tmp_no_audio_{uuid.uuid4().hex}{ext}"
+    try:
+        _run_ffmpeg([_resolve_binary("ffmpeg"), "-y", "-i", src,
+                     "-map", "0", "-c", "copy", "-an", tmp])
+        _replace_locked_safe(tmp, src)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+    return video_file
 
 
 def resize_taiko_video(folder: str, video_file: str, blur: bool) -> str:
@@ -2486,9 +2588,16 @@ def retime_beatmap(bm: Beatmap, segments: list, resnap_equalise: bool = False):
 
 def _rewrite_red_lines(bm: Beatmap, segments: list):
     """Replace every uninherited (red) timing point in `bm` with a fresh one
-    per `segments` entry, keeping all existing green lines untouched."""
+    per `segments` entry, keeping all existing green lines untouched.
+
+    New red lines inherit volume and kiai from their immediate predecessor
+    in the final timing list, including green lines and other new red lines.
+    Resolve this here so moved/deleted lines and each diff's own green lines
+    are taken into account (after any green-line retiming).
+    """
     greens = [tp for tp in bm.timing_points if tp.uninherited == 0]
     new_tps = list(greens)
+    added_ids = set()
     for s in segments:
         new_tps.append(TimingPoint(
             time=float(stable_round(s["new_time"])),
@@ -2500,6 +2609,15 @@ def _rewrite_red_lines(bm: Beatmap, segments: list):
             uninherited=1,
             effects=(int(s.get("effects", 0)) & ~8) | (8 if s.get("omit_barline") else 0),
         ))
+        if s.get("is_new"):
+            added_ids.add(id(new_tps[-1]))
+    previous = None
+    # Match the stable time ordering used by Beatmap.save(), including ties.
+    for tp in sorted(new_tps, key=lambda t: t.time):
+        if id(tp) in added_ids and previous is not None:
+            tp.volume = previous.volume
+            tp.effects = (tp.effects & ~1) | (previous.effects & 1)
+        previous = tp
     bm.timing_points = new_tps
 
 

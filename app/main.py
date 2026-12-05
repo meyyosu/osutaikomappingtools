@@ -61,7 +61,7 @@ def _relaunch_process():
                  # root window could otherwise get stuck on
 
 APP_TITLE = "osu!taiko Mapping Tools"
-APP_VERSION = "2.0"
+APP_VERSION = "2.02"
 UPDATE_REPO = "meyyosu/osutaikomappingtools"
 UPDATE_API_URL = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
 
@@ -968,7 +968,8 @@ class App(tk.Tk):
                 self._hide_busy_overlay()
 
     def run_cancellable_job(self, busy_msg: str, work_fn, on_success=None, on_error=None,
-                             on_cancel=None, cancelled_toast: str = "Cancelled!"):
+                             on_cancel=None, cancelled_toast: str = "Cancelled!",
+                             on_progress=None):
         """Runs `work_fn(cancel_event)` on a worker thread under the shared
         busy overlay with a Cancel button — the common shape behind every
         "install ffmpeg/mpv" and long-running ffmpeg-encode flow in this
@@ -996,7 +997,7 @@ class App(tk.Tk):
         state (e.g. re-enabling a button that was disabled/relabeled
         "Installing..." for the duration)."""
         cancel_event = threading.Event()
-        state = {"cancelled": False, "progress": None}
+        state = {"cancelled": False, "finished": False, "progress": None, "message": busy_msg}
 
         def handle_cancel_click():
             if state["cancelled"]:
@@ -1018,16 +1019,32 @@ class App(tk.Tk):
             if not state["cancelled"]:
                 state["progress"] = fraction
 
+        def report_status(message):
+            if not state["cancelled"]:
+                state["message"] = message
+                state["progress"] = None
+
+        def poll_progress():
+            if state["cancelled"] or state["finished"]:
+                return
+            if on_progress is not None:
+                on_progress(state["message"], state["progress"])
+            self.after(200, poll_progress)
+
+        if on_progress is not None:
+            self.after(0, poll_progress)
+
         def worker():
             result = None
             err_msg = None
             try:
-                with logic.progress_reporting(report_progress):
+                with logic.progress_reporting(report_progress, cancel_event, report_status):
                     result = work_fn(cancel_event)
             except Exception as e:
                 err_msg = str(e)
 
             def finish():
+                state["finished"] = True
                 if state["cancelled"]:
                     return
                 if (err_msg is None and self._busy_depth == 1 and
@@ -1102,6 +1119,8 @@ class App(tk.Tk):
         win._busy_icon_key = None
 
         def spin(angle=90):
+            status = win._busy_progress_state.get("message", message)
+            canvas.itemconfigure(text, text=status)
             progress = win._busy_progress_state["progress"]
             if self._busy_depth > 1:
                 progress = None
@@ -1750,6 +1769,18 @@ class App(tk.Tk):
         download_btn = _make_ghost_button(download_card.body, "Install Automatically",
                                            lambda: do_install_resources())
         download_btn.pack(anchor="w")
+        resource_status = tk.StringVar(value="")
+        resource_status_label = tk.Label(download_card.body, textvariable=resource_status,
+                                        bg=FRONT_BG, fg=FRONT_TEXT_MUTED,
+                                        font=("Segoe UI", 10), wraplength=490, justify="left")
+
+        def update_resource_status(message, fraction):
+            if not resource_status_label.winfo_exists():
+                return
+            resource_status.set(message)
+            if not resource_status_label.winfo_manager():
+                resource_status_label.pack(anchor="w", pady=(8, 0))
+                download_card.redraw()
 
         def do_install_resources():
             original_text = "Install Automatically"
@@ -1770,12 +1801,14 @@ class App(tk.Tk):
                 return
 
             download_btn.configure(state="disabled", text="Installing...")
+            update_resource_status("Starting resource installation...", None)
             download_card.redraw()
 
             def work(cancel_event):
                 errors = []
                 installed = []
-                if need_ffmpeg_bin or need_ffprobe_bin:
+                if (need_ffmpeg_bin or need_ffprobe_bin) and not cancel_event.is_set():
+                    logic.report_job_status("Installing FFmpeg + ffprobe...")
                     try:
                         logic.install_ffmpeg_suite_bundled(need_ffmpeg_bin, need_ffprobe_bin)
                         names = [n for need, n in ((need_ffmpeg_bin, "ffmpeg"), (need_ffprobe_bin, "ffprobe")) if need]
@@ -1783,18 +1816,21 @@ class App(tk.Tk):
                     except Exception as e:
                         errors.append(f"FFmpeg: {e}")
                 if need_bass and not cancel_event.is_set():
+                    logic.report_job_status("Installing BASS audio engine...")
                     try:
                         logic.install_bass_bundled()
                         installed.append("BASS")
                     except Exception as e:
                         errors.append(f"BASS: {e}")
                 if need_mpv and not cancel_event.is_set():
+                    logic.report_job_status("Installing mpv video playback...")
                     try:
                         logic.install_mpv_bundled()
                         installed.append("mpv")
                     except Exception as e:
                         errors.append(f"mpv: {e}")
                 if need_waifu2x and not cancel_event.is_set():
+                    logic.report_job_status("Installing waifu2x...")
                     try:
                         logic.install_waifu2x_bundled()
                         installed.append("waifu2x")
@@ -1805,6 +1841,8 @@ class App(tk.Tk):
             def reset_button():
                 if download_btn.winfo_exists():
                     download_btn.configure(state="normal", text=original_text)
+                    resource_status.set("")
+                    resource_status_label.pack_forget()
                     download_card.redraw()
 
             def on_success(result):
@@ -1825,6 +1863,7 @@ class App(tk.Tk):
                 "Installing ffmpeg + ffprobe, BASS, mpv and waifu2x (may take a few minutes)... Please wait...",
                 work, on_success=on_success, on_error=on_error, on_cancel=reset_button,
                 cancelled_toast="Installation Cancelled!",
+                on_progress=update_resource_status,
             )
 
         # ------------------------------------------------------------------
@@ -2104,6 +2143,18 @@ class App(tk.Tk):
         download_btn = _make_ghost_button(download_card.body, "Install Automatically",
                                            lambda: do_install_resources())
         download_btn.pack(anchor="w")
+        resource_status = tk.StringVar(value="")
+        resource_status_label = tk.Label(download_card.body, textvariable=resource_status,
+                                        bg=FRONT_BG, fg=FRONT_TEXT_MUTED,
+                                        font=("Segoe UI", 10), wraplength=490, justify="left")
+
+        def update_resource_status(message, fraction):
+            if not resource_status_label.winfo_exists():
+                return
+            resource_status.set(message)
+            if not resource_status_label.winfo_manager():
+                resource_status_label.pack(anchor="w", pady=(8, 0))
+                download_card.redraw()
 
         def do_install_resources():
             original_text = "Install Automatically"
@@ -2124,12 +2175,14 @@ class App(tk.Tk):
                 return
 
             download_btn.configure(state="disabled", text="Installing...")
+            update_resource_status("Starting resource installation...", None)
             download_card.redraw()
 
             def work(cancel_event):
                 errors = []
                 installed = []
-                if need_ffmpeg_bin or need_ffprobe_bin:
+                if (need_ffmpeg_bin or need_ffprobe_bin) and not cancel_event.is_set():
+                    logic.report_job_status("Installing FFmpeg + ffprobe...")
                     try:
                         logic.install_ffmpeg_suite_bundled(need_ffmpeg_bin, need_ffprobe_bin)
                         names = [n for need, n in ((need_ffmpeg_bin, "ffmpeg"), (need_ffprobe_bin, "ffprobe")) if need]
@@ -2137,18 +2190,21 @@ class App(tk.Tk):
                     except Exception as e:
                         errors.append(f"FFmpeg: {e}")
                 if need_bass and not cancel_event.is_set():
+                    logic.report_job_status("Installing BASS audio engine...")
                     try:
                         logic.install_bass_bundled()
                         installed.append("BASS")
                     except Exception as e:
                         errors.append(f"BASS: {e}")
                 if need_mpv and not cancel_event.is_set():
+                    logic.report_job_status("Installing mpv video playback...")
                     try:
                         logic.install_mpv_bundled()
                         installed.append("mpv")
                     except Exception as e:
                         errors.append(f"mpv: {e}")
                 if need_waifu2x and not cancel_event.is_set():
+                    logic.report_job_status("Installing waifu2x...")
                     try:
                         logic.install_waifu2x_bundled()
                         installed.append("waifu2x")
@@ -2159,6 +2215,8 @@ class App(tk.Tk):
             def reset_button():
                 if download_btn.winfo_exists():
                     download_btn.configure(state="normal", text=original_text)
+                    resource_status.set("")
+                    resource_status_label.pack_forget()
                     download_card.redraw()
 
             def on_success(result):
@@ -2179,6 +2237,7 @@ class App(tk.Tk):
                 "Installing ffmpeg + ffprobe, BASS, mpv and waifu2x (may take a few minutes)... Please wait...",
                 work, on_success=on_success, on_error=on_error, on_cancel=reset_button,
                 cancelled_toast="Installation Cancelled!",
+                on_progress=update_resource_status,
             )
 
         # ------------------------------------------------------------------
