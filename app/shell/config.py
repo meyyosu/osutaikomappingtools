@@ -14,7 +14,8 @@ FIRST_RUN_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".osu_taiko_helper
 METADATA_AUTOFILL_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".osu_taiko_helper_metadata_autofill.txt")
 METADATA_DISPLAY_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".osu_taiko_helper_metadata_display.txt")
 EARLY_VOLUME_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".osu_taiko_helper_early_volume.json")
-WAIFU2X_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".osu_taiko_helper_waifu2x.json")
+BG_UPSCALE_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".osu_taiko_helper_upscale_bg.json")
+_LEGACY_WAIFU2X_CONFIG_PATH = os.path.join(os.path.expanduser("~"), ".osu_taiko_helper_waifu2x.json")
 SONG_INDEX_CACHE_PATH = os.path.join(os.path.expanduser("~"), ".osu_taiko_helper_songindex_cache.json")
 
 
@@ -201,27 +202,42 @@ def save_early_volume_config(settings: dict):
             json.dump({k: settings[k] for k in EARLY_VOLUME_DEFAULTS if k in settings}, f)
     except OSError:
         pass
-WAIFU2X_DEFAULTS = {
-    "model": "CUnet", "scale": "RC compliance", "format": "jpg", "denoise": "0",
+
+
+BG_UPSCALE_DEFAULTS = {
+    "model": logic.REALESRGAN_DEFAULT_MODEL,
+    "scale": "RC compliance",
+    "format": "jpg",
 }
 
 
-def load_waifu2x_config() -> dict:
-    settings = dict(WAIFU2X_DEFAULTS)
+def load_bg_upscale_config() -> dict:
+    settings = dict(BG_UPSCALE_DEFAULTS)
+    path = BG_UPSCALE_CONFIG_PATH if os.path.isfile(BG_UPSCALE_CONFIG_PATH) else _LEGACY_WAIFU2X_CONFIG_PATH
     try:
-        with open(WAIFU2X_CONFIG_PATH, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        if isinstance(data, dict):
-            settings.update({k: str(data[k]) for k in WAIFU2X_DEFAULTS if k in data})
-    except (OSError, ValueError, json.JSONDecodeError, TypeError):
-        pass
+    except (OSError, ValueError):
+        return settings
+    if not isinstance(data, dict):
+        return settings
+
+    model = data.get("model")
+    if model == "UpConv7 Photo":
+        model = "General / Photo"
+    if model in logic.REALESRGAN_MODEL_OPTIONS:
+        settings["model"] = model
+    if data.get("scale") in logic.REALESRGAN_SCALE_OPTIONS:
+        settings["scale"] = data["scale"]
+    if data.get("format") in logic.REALESRGAN_FORMAT_OPTIONS:
+        settings["format"] = data["format"]
     return settings
 
 
-def save_waifu2x_config(settings: dict):
+def save_bg_upscale_config(settings: dict):
     try:
-        with open(WAIFU2X_CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump({k: settings[k] for k in WAIFU2X_DEFAULTS if k in settings}, f)
+        with open(BG_UPSCALE_CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump({k: settings[k] for k in BG_UPSCALE_DEFAULTS if k in settings}, f)
     except OSError:
         pass
 

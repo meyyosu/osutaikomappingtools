@@ -12,12 +12,12 @@ from .config import (
     load_metadata_display_mode,
     load_osu_folder_config,
     load_song_index_mode,
-    load_waifu2x_config,
+    load_bg_upscale_config,
     load_window_geometry_config,
     save_coord_config,
     save_early_volume_config,
     save_metadata_autofill_config,
-    save_waifu2x_config,
+    save_bg_upscale_config,
     save_window_geometry_config,
 )
 from .constants import (
@@ -74,7 +74,7 @@ class App(
         self._last_live_sync_key = None
         self.metadata_autofill = load_metadata_autofill_config()
         self.early_volume_settings = load_early_volume_config()
-        self.waifu2x_config = load_waifu2x_config()
+        self.bg_upscale_config = load_bg_upscale_config()
 
         self._busy_depth = 0
         self._busy_win = None
@@ -112,9 +112,9 @@ class App(
         self.early_volume_settings = settings
         save_early_volume_config(settings)
 
-    def save_waifu2x_settings(self, settings: dict):
-        self.waifu2x_config = settings
-        save_waifu2x_config(settings)
+    def save_bg_upscale_settings(self, settings: dict):
+        self.bg_upscale_config = settings
+        save_bg_upscale_config(settings)
 
     def _on_close_request(self):
         """The default WM_DELETE_WINDOW handler is overridden so a running

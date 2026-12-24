@@ -3,7 +3,7 @@
 import os
 import tkinter as tk
 from tkinter import filedialog
-import tools_logic as logic
+from logic import binaries, installers, progress, upscaling
 from .config import (
     SONG_INDEX_MODE_OPTIONS,
     is_valid_osu_songs_folder,
@@ -22,6 +22,103 @@ from .helpers import (
 from .updates import (
     _relaunch_process,
 )
+
+
+_RESOURCE_HELP = (
+    "ffmpeg + ffprobe\nBASS audio engine\nmpv video playback\nReal-ESRGAN"
+)
+
+
+def _add_resource_install_button(app, win, download_card):
+    from ui.dialogs import _show_alert
+    from ui.theme import FRONT_BG, FRONT_TEXT_MUTED
+    from ui.widgets import _make_ghost_button
+
+    original_text = "Install Automatically"
+    title = "Download resources"
+    resource_status = tk.StringVar(master=win)
+    resource_status_label = tk.Label(
+        download_card.body, textvariable=resource_status, bg=FRONT_BG,
+        fg=FRONT_TEXT_MUTED, font=("Segoe UI", 10), wraplength=490, justify="left",
+    )
+
+    def update_resource_status(message, _fraction):
+        if not resource_status_label.winfo_exists():
+            return
+        resource_status.set(message)
+        if not resource_status_label.winfo_manager():
+            resource_status_label.pack(anchor="w", pady=(8, 0))
+            download_card.redraw()
+
+    def reset_button():
+        if download_btn.winfo_exists():
+            download_btn.configure(state="normal", text=original_text)
+            resource_status.set("")
+            resource_status_label.pack_forget()
+            download_card.redraw()
+
+    def on_success(result):
+        installed, errors = result
+        reset_button()
+        if win.winfo_exists():
+            if errors:
+                _show_alert(win, title, "\n\n".join(errors))
+            else:
+                _show_alert(win, title, f"{' and '.join(installed)} installed successfully.")
+
+    def on_error(message):
+        reset_button()
+        if win.winfo_exists():
+            _show_alert(win, title, message)
+
+    def do_install_resources():
+        missing = []
+        need_ffmpeg = not binaries.ffmpeg_available()
+        need_ffprobe = not binaries.ffprobe_available()
+        if need_ffmpeg or need_ffprobe:
+            names = [name for name, needed in (("ffmpeg", need_ffmpeg), ("ffprobe", need_ffprobe)) if needed]
+            missing.append((" + ".join(names), "FFmpeg",
+                            lambda: installers.install_ffmpeg_suite_bundled(need_ffmpeg, need_ffprobe)))
+
+        for name, available, install in (
+            ("BASS", installers.bass_available, installers.install_bass_bundled),
+            ("mpv", installers.mpv_available, installers.install_mpv_bundled),
+            ("Real-ESRGAN", upscaling.realesrgan_available, upscaling.install_realesrgan_bundled),
+        ):
+            if not available():
+                missing.append((name, name, install))
+
+        if not missing:
+            _show_alert(win, title, "ffmpeg, ffprobe, BASS, mpv, and Real-ESRGAN are already installed.")
+            return
+
+        download_btn.configure(state="disabled", text="Installing...")
+        update_resource_status("Starting resource installation...", None)
+        download_card.redraw()
+
+        def work(cancel_event):
+            installed, errors = [], []
+            for name, error_name, install in missing:
+                if cancel_event.is_set():
+                    break
+                progress.report_job_status(f"Installing {name}...")
+                try:
+                    install()
+                    installed.append(name)
+                except progress.JobCancelled:
+                    raise
+                except Exception as error:
+                    errors.append(f"{error_name}: {error}")
+            return installed, errors
+
+        app.run_cancellable_job(
+            "Installing resources. This may take a few minutes.",
+            work, on_success=on_success, on_error=on_error, on_cancel=reset_button,
+            cancelled_toast="Installation Cancelled!", on_progress=update_resource_status,
+        )
+
+    download_btn = _make_ghost_button(download_card.body, original_text, do_install_resources)
+    download_btn.pack(anchor="w")
 
 
 class SettingsMixin:
@@ -225,115 +322,12 @@ class SettingsMixin:
         # 6. Download resources
         # ------------------------------------------------------------------
         download_card = section_card()
-        section_heading(download_card.body, "6. Download Resources",
-                         "Including\n\n"
-                         "- ffmpeg + ffprobe\n"
-                         "- BASS audio engine\n"
-                         "- mpv video playback\n"
-                         "- waifu2x")
+        section_heading(download_card.body, "6. Download Resources", _RESOURCE_HELP)
 
         tk.Label(download_card.body, text="They are required to use certain tools.",
                  bg=FRONT_BG, fg=FRONT_TEXT_MUTED, font=("Segoe UI", 10)).pack(anchor="w", pady=(0, 10))
 
-        download_btn = _make_ghost_button(download_card.body, "Install Automatically",
-                                           lambda: do_install_resources())
-        download_btn.pack(anchor="w")
-        resource_status = tk.StringVar(value="")
-        resource_status_label = tk.Label(download_card.body, textvariable=resource_status,
-                                        bg=FRONT_BG, fg=FRONT_TEXT_MUTED,
-                                        font=("Segoe UI", 10), wraplength=490, justify="left")
-
-        def update_resource_status(message, fraction):
-            if not resource_status_label.winfo_exists():
-                return
-            resource_status.set(message)
-            if not resource_status_label.winfo_manager():
-                resource_status_label.pack(anchor="w", pady=(8, 0))
-                download_card.redraw()
-
-        def do_install_resources():
-            original_text = "Install Automatically"
-
-            # Checked independently — audio_tools_fully_available() only
-            # says "is anything missing", not *which* binary, so a system
-            # with ffmpeg but no ffprobe (or vice versa) needs to still
-            # trigger an install that fetches just the missing one, not
-            # get short-circuited by treating the pair as one unit.
-            need_ffmpeg_bin = not logic.ffmpeg_available()
-            need_ffprobe_bin = not logic.ffprobe_available()
-            need_mpv = not logic.mpv_available()
-            need_bass = not logic.bass_available()
-            need_waifu2x = not logic.waifu2x_available()
-            if not need_ffmpeg_bin and not need_ffprobe_bin and not need_mpv and not need_bass and not need_waifu2x:
-                _show_alert(win, "Download resources",
-                            "ffmpeg, ffprobe, BASS, mpv and waifu2x are already installed.")
-                return
-
-            download_btn.configure(state="disabled", text="Installing...")
-            update_resource_status("Starting resource installation...", None)
-            download_card.redraw()
-
-            def work(cancel_event):
-                errors = []
-                installed = []
-                if (need_ffmpeg_bin or need_ffprobe_bin) and not cancel_event.is_set():
-                    logic.report_job_status("Installing FFmpeg + ffprobe...")
-                    try:
-                        logic.install_ffmpeg_suite_bundled(need_ffmpeg_bin, need_ffprobe_bin)
-                        names = [n for need, n in ((need_ffmpeg_bin, "ffmpeg"), (need_ffprobe_bin, "ffprobe")) if need]
-                        installed.append(" + ".join(names))
-                    except Exception as e:
-                        errors.append(f"FFmpeg: {e}")
-                if need_bass and not cancel_event.is_set():
-                    logic.report_job_status("Installing BASS audio engine...")
-                    try:
-                        logic.install_bass_bundled()
-                        installed.append("BASS")
-                    except Exception as e:
-                        errors.append(f"BASS: {e}")
-                if need_mpv and not cancel_event.is_set():
-                    logic.report_job_status("Installing mpv video playback...")
-                    try:
-                        logic.install_mpv_bundled()
-                        installed.append("mpv")
-                    except Exception as e:
-                        errors.append(f"mpv: {e}")
-                if need_waifu2x and not cancel_event.is_set():
-                    logic.report_job_status("Installing waifu2x...")
-                    try:
-                        logic.install_waifu2x_bundled()
-                        installed.append("waifu2x")
-                    except Exception as e:
-                        errors.append(f"waifu2x: {e}")
-                return installed, errors
-
-            def reset_button():
-                if download_btn.winfo_exists():
-                    download_btn.configure(state="normal", text=original_text)
-                    resource_status.set("")
-                    resource_status_label.pack_forget()
-                    download_card.redraw()
-
-            def on_success(result):
-                installed, errors = result
-                reset_button()
-                if win.winfo_exists():
-                    if errors:
-                        _show_alert(win, "Download resources", "\n\n".join(errors))
-                    else:
-                        _show_alert(win, "Download resources", f"{' and '.join(installed)} installed successfully.")
-
-            def on_error(err_msg):
-                reset_button()
-                if win.winfo_exists():
-                    _show_alert(win, "Download resources", err_msg)
-
-            self.run_cancellable_job(
-                "Installing ffmpeg + ffprobe, BASS, mpv and waifu2x (may take a few minutes)... Please wait...",
-                work, on_success=on_success, on_error=on_error, on_cancel=reset_button,
-                cancelled_toast="Installation Cancelled!",
-                on_progress=update_resource_status,
-            )
+        _add_resource_install_button(self, win, download_card)
 
         # ------------------------------------------------------------------
         # Apply / Restart
@@ -606,117 +600,14 @@ class SettingsMixin:
         # 3. Download extra resources
         # ------------------------------------------------------------------
         download_card = section_card()
-        section_heading(download_card.body, "3. Download Extra Resources",
-                         "Including:\n\n"
-                         "- ffmpeg + ffprobe\n"
-                         "- BASS audio engine\n"
-                         "- mpv video playback\n"
-                         "- waifu2x")
+        section_heading(download_card.body, "3. Download Extra Resources", _RESOURCE_HELP)
 
         tk.Label(download_card.body, text="These are required to run certain features in this tool. "
                                            "You can install them now or later in Settings.",
                  bg=FRONT_BG, fg=FRONT_TEXT_MUTED, wraplength=490, justify="left",
                  font=("Segoe UI", 10)).pack(anchor="w", pady=(0, 10))
 
-        download_btn = _make_ghost_button(download_card.body, "Install Automatically",
-                                           lambda: do_install_resources())
-        download_btn.pack(anchor="w")
-        resource_status = tk.StringVar(value="")
-        resource_status_label = tk.Label(download_card.body, textvariable=resource_status,
-                                        bg=FRONT_BG, fg=FRONT_TEXT_MUTED,
-                                        font=("Segoe UI", 10), wraplength=490, justify="left")
-
-        def update_resource_status(message, fraction):
-            if not resource_status_label.winfo_exists():
-                return
-            resource_status.set(message)
-            if not resource_status_label.winfo_manager():
-                resource_status_label.pack(anchor="w", pady=(8, 0))
-                download_card.redraw()
-
-        def do_install_resources():
-            original_text = "Install Automatically"
-
-            # Checked independently — audio_tools_fully_available() only
-            # says "is anything missing", not *which* binary, so a system
-            # with ffmpeg but no ffprobe (or vice versa) needs to still
-            # trigger an install that fetches just the missing one, not
-            # get short-circuited by treating the pair as one unit.
-            need_ffmpeg_bin = not logic.ffmpeg_available()
-            need_ffprobe_bin = not logic.ffprobe_available()
-            need_mpv = not logic.mpv_available()
-            need_bass = not logic.bass_available()
-            need_waifu2x = not logic.waifu2x_available()
-            if not need_ffmpeg_bin and not need_ffprobe_bin and not need_mpv and not need_bass and not need_waifu2x:
-                _show_alert(win, "Download resources",
-                            "ffmpeg, ffprobe, BASS, mpv and waifu2x are already installed.")
-                return
-
-            download_btn.configure(state="disabled", text="Installing...")
-            update_resource_status("Starting resource installation...", None)
-            download_card.redraw()
-
-            def work(cancel_event):
-                errors = []
-                installed = []
-                if (need_ffmpeg_bin or need_ffprobe_bin) and not cancel_event.is_set():
-                    logic.report_job_status("Installing FFmpeg + ffprobe...")
-                    try:
-                        logic.install_ffmpeg_suite_bundled(need_ffmpeg_bin, need_ffprobe_bin)
-                        names = [n for need, n in ((need_ffmpeg_bin, "ffmpeg"), (need_ffprobe_bin, "ffprobe")) if need]
-                        installed.append(" + ".join(names))
-                    except Exception as e:
-                        errors.append(f"FFmpeg: {e}")
-                if need_bass and not cancel_event.is_set():
-                    logic.report_job_status("Installing BASS audio engine...")
-                    try:
-                        logic.install_bass_bundled()
-                        installed.append("BASS")
-                    except Exception as e:
-                        errors.append(f"BASS: {e}")
-                if need_mpv and not cancel_event.is_set():
-                    logic.report_job_status("Installing mpv video playback...")
-                    try:
-                        logic.install_mpv_bundled()
-                        installed.append("mpv")
-                    except Exception as e:
-                        errors.append(f"mpv: {e}")
-                if need_waifu2x and not cancel_event.is_set():
-                    logic.report_job_status("Installing waifu2x...")
-                    try:
-                        logic.install_waifu2x_bundled()
-                        installed.append("waifu2x")
-                    except Exception as e:
-                        errors.append(f"waifu2x: {e}")
-                return installed, errors
-
-            def reset_button():
-                if download_btn.winfo_exists():
-                    download_btn.configure(state="normal", text=original_text)
-                    resource_status.set("")
-                    resource_status_label.pack_forget()
-                    download_card.redraw()
-
-            def on_success(result):
-                installed, errors = result
-                reset_button()
-                if win.winfo_exists():
-                    if errors:
-                        _show_alert(win, "Download resources", "\n\n".join(errors))
-                    else:
-                        _show_alert(win, "Download resources", f"{' and '.join(installed)} installed successfully.")
-
-            def on_error(err_msg):
-                reset_button()
-                if win.winfo_exists():
-                    _show_alert(win, "Download resources", err_msg)
-
-            self.run_cancellable_job(
-                "Installing ffmpeg + ffprobe, BASS, mpv and waifu2x (may take a few minutes)... Please wait...",
-                work, on_success=on_success, on_error=on_error, on_cancel=reset_button,
-                cancelled_toast="Installation Cancelled!",
-                on_progress=update_resource_status,
-            )
+        _add_resource_install_button(self, win, download_card)
 
         # ------------------------------------------------------------------
         # All set!

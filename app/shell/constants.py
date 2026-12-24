@@ -2,7 +2,7 @@
 
 APP_TITLE = "osu!taiko Mapping Tools"
 
-APP_VERSION = "2.04"
+APP_VERSION = "2.05"
 
 UPDATE_REPO = "meyyosu/osutaikomappingtools"
 
