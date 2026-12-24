@@ -10,6 +10,7 @@ from osu_parser import Beatmap
 from .file_ops import (
     _unique_dest_filename,
 )
+from .progress import check_job_cancelled
 
 
 
@@ -197,6 +198,15 @@ def apply_bg_offset(folder: str, diff_files: List[str], bg_file: str, new_offset
 RC_MAX_BG_W, RC_MAX_BG_H = 2560, 1440
 
 
+def fit_bg_to_rc(w: int, h: int) -> tuple[int, int]:
+    """Fit a background to the RC dimensions while preserving its aspect ratio."""
+    width_factor = RC_MAX_BG_W / w
+    height_factor = RC_MAX_BG_H / h
+    if width_factor <= height_factor:
+        return RC_MAX_BG_W, max(1, round(h * width_factor))
+    return max(1, round(w * height_factor)), RC_MAX_BG_H
+
+
 def downscale_bg_image(folder: str, bg_file: str) -> "tuple[str, bool]":
     """Fit an oversized background inside the 2560x1440 RC container.
 
@@ -207,6 +217,7 @@ def downscale_bg_image(folder: str, bg_file: str) -> "tuple[str, bool]":
     """
     from PIL import Image
 
+    check_job_cancelled()
     folder = os.path.abspath(folder)
     src_path = os.path.join(folder, bg_file)
     if not os.path.isfile(src_path):
@@ -217,12 +228,7 @@ def downscale_bg_image(folder: str, bg_file: str) -> "tuple[str, bool]":
         if w <= RC_MAX_BG_W and h <= RC_MAX_BG_H:
             return bg_file, False
 
-        factor = min(RC_MAX_BG_W / w, RC_MAX_BG_H / h)
-        if factor >= 1.0:
-            return bg_file, False
-        tw = max(1, round(w * factor))
-        th = max(1, round(h * factor))
-        resized = im.resize((tw, th), Image.LANCZOS)
+        resized = im.resize(fit_bg_to_rc(w, h), Image.LANCZOS)
 
         ext = os.path.splitext(bg_file)[1].lower()
         fd, tmp_out = tempfile.mkstemp(suffix=ext or ".png", dir=folder)
@@ -232,6 +238,7 @@ def downscale_bg_image(folder: str, bg_file: str) -> "tuple[str, bool]":
                 resized.convert("RGB").save(tmp_out, "JPEG", quality=95)
             else:
                 resized.save(tmp_out, "PNG")
+            check_job_cancelled()
             os.replace(tmp_out, src_path)
             tmp_out = None
         finally:

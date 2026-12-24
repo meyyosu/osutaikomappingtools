@@ -81,7 +81,7 @@ from ui.dialogs import (
     _ask_silence_quality_choice,
     _ask_ffmpeg_required_choice,
     _ask_mpv_required_choice,
-    _ask_waifu2x_required_choice,
+    _ask_realesrgan_required_choice,
     _show_alert,
     _ask_yesno,
     _ask_okcancel,
@@ -139,7 +139,7 @@ from ui.timing import (
 from ui.background import (
     BgOffsetShifterFrame,
     PreviewWindow,
-    Waifu2xConfigWindow,
+    BgUpscaleConfigWindow,
 )
 from ui.video import (
     VideoPreviewWindow,

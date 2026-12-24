@@ -1,5 +1,15 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from pathlib import Path
+
+
+strain_dir = Path(SPECPATH) / 'strain_helper'
+if not (strain_dir / 'StrainHelper.exe').is_file() or not (strain_dir / 'licenses' / 'packages.json').is_file():
+    raise SystemExit('Build Strain Helper with tools/strain_helper/build.ps1 before packaging the app.')
+
+# Keep the self-contained .NET publish directory and its notices together.
+# The helper runs in its own process and supplies its own DLLs.
+strain_files = Tree(str(strain_dir), prefix='strain_helper', excludes=['*.pdb'])
 
 a = Analysis(
     ['main.py'],
@@ -21,6 +31,7 @@ exe = EXE(
     a.scripts,
     a.binaries,
     a.datas,
+    strain_files,
     [],
     name='osu_taiko_mapping_tools',
     debug=False,

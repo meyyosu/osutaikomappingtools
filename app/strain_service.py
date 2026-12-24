@@ -6,12 +6,12 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 import subprocess
 import sys
 import threading
 
+from logic.strain_helper import find_strain_helper
 from section_intensity import Sample, Timeline, normalize
 
 
@@ -29,14 +29,14 @@ class StrainUnavailable(RuntimeError):
 
 
 def helper_command():
-    roots = [Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent)),
-             Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent]
-    for root in roots:
-        path = root / "strain_helper" / "StrainHelper.exe"
-        if path.is_file():
-            return [str(path)]
-    raise StrainUnavailable("Difficulty strain unavailable: build the official osu!taiko helper with "
-                            "tools/strain_helper/build.ps1. Note density remains available.")
+    path = find_strain_helper()
+    if path is None:
+        if getattr(sys, "frozen", False):
+            raise StrainUnavailable("The bundled Strain Helper is missing. Use a complete Windows build to view "
+                                    "difficulty strain. Note density is available now.")
+        raise StrainUnavailable("Build Strain Helper with tools/strain_helper/build.ps1 to view difficulty strain. "
+                                "Note density is available now.")
+    return [str(path)]
 
 
 def decode_strains(payload) -> StrainData:

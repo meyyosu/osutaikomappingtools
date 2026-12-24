@@ -19,13 +19,14 @@ module. These modules have no GUI dependencies.
 | `song_index.py` | Standalone song index building and searching |
 | `filenames.py` | Beatmap filename checks and fixes |
 | `background.py` | Background imports, preview geometry, offsets and downscaling |
-| `upscaling.py` | waifu2x discovery, installation, configuration and upscaling |
+| `upscaling.py` | Real-ESRGAN discovery, installation, and background upscaling |
 | `audio.py` | Silence, re-encoding, volume processing and audio filename lookup |
 | `video.py` | Video imports, resizing, audio removal, offsets and storyboard code |
 | `waveform.py` | Audio waveform decoding and its shared cache |
 | `media_probe.py` | Audio/video duration, bitrate, stream and size probing |
 | `binaries.py` | Bundled binary paths, availability checks and subprocess flags |
 | `installers.py` | BASS, FFmpeg and mpv resource installation |
+| `strain_helper.py` | Strain Helper discovery for source and packaged builds |
 | `downloads.py` | Streaming downloads, redirects, progress and cancellation |
 | `processes.py` | FFmpeg execution, progress reporting, cancellation and timeouts |
 | `progress.py` | Shared thread-local job context and JobCancelled exception |
