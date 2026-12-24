@@ -8,8 +8,10 @@ import threading
 import time
 import wave
 from array import array
+from bisect import bisect_right
 from fractions import Fraction
 import tkinter as tk
+from tkinter.font import Font
 from tkinter import ttk
 import osu_parser
 import tools_logic as logic
@@ -49,8 +51,10 @@ from .widgets import (
     LightSwitch,
     _TransportButton,
     _add_hover_tooltip,
+    _draw_rounded_rect,
     _make_accent_button,
     _make_ghost_button,
+    _render_checkbox_icon,
     _style_light_body,
 )
 
@@ -117,6 +121,7 @@ class TimingEditorFrame(BaseToolFrame):
 
     ROW_COLS = ("sel_chk", "nbpm_spin", "noff_spin", "doff_spin", "dbpm_spin",
                  "bl_chk", "ts_spin")   # grid column order within a row frame
+    EDIT_COLS = (1, 2, 3, 4, 6)
 
     def __init__(self, master, app):
         super().__init__(master, app)
@@ -263,17 +268,21 @@ class TimingEditorFrame(BaseToolFrame):
                 continue
             tk.Label(self.hdr_frame, text=txt, bg=FRONT_BG, fg=FRONT_TEXT_MUTED,
                      font=("Segoe UI", 9, "bold")).grid(row=0, column=col, padx=6, pady=(6, 4))
-        self.hdr_frame.bind("<Configure>", lambda _e: self._sync_scrollregions())
         tk.Frame(tbl_wrap, bg=FRONT_BORDER, height=1).grid(row=1, column=0, sticky="ew")
 
         self.table_canvas = tk.Canvas(tbl_wrap, bg=FRONT_BG, highlightthickness=0, height=180,
-                                      yscrollincrement=1)
+                                      yscrollincrement=1, takefocus=1)
         self.table_canvas.grid(row=2, column=0, sticky="nsew")
         tbl_scroll = AutoHideScrollbar(tbl_wrap, command=self._table_yview, target=self.table_canvas)
         tbl_scroll.grid(row=0, column=1, rowspan=3, sticky="ns")
         x_scroll = AutoHideScrollbar(tbl_wrap, orient="horizontal", command=self._table_xview, target=self.table_canvas)
         x_scroll.grid(row=3, column=0, sticky="ew")
         self.table_canvas.configure(yscrollcommand=tbl_scroll.set, xscrollcommand=x_scroll.set)
+        self._table_display_rows = []
+        self._table_edit_row = None
+        self._table_mouse_entry = None
+        self._table_hover_row = None
+        self._table_font = Font(self, font=("Segoe UI", 11))
         self.table_resize_handle = tk.Canvas(
             tbl_wrap, height=10, bg=FRONT_BG, highlightthickness=0,
             cursor="sb_v_double_arrow")
@@ -284,18 +293,18 @@ class TimingEditorFrame(BaseToolFrame):
         self.table_resize_handle.bind("<ButtonRelease-1>", self._finish_table_resize)
         self._table_resize_start = None
         self._table_resize_guide = tk.Frame(self.advanced_controls, bg=LIGHT_ACCENT, height=2)
-        self.table_inner = tk.Frame(self.table_canvas, bg=FRONT_BG)
-        self.table_canvas.create_window((0, 0), window=self.table_inner, anchor="nw")
-        self.table_inner.bind("<Configure>", lambda _e: self._sync_scrollregions())
-        self._bind_table_wheel(tbl_wrap)
-        self._bind_table_wheel(self.hdr_canvas)
-        self._bind_table_wheel(self.table_canvas)
-        self._bind_table_wheel(self.table_inner)
-        self._bind_table_wheel(self.hdr_frame)
-
-        self.empty_lbl = tk.Label(self.table_inner, text="No map loaded.",
+        self.empty_lbl = tk.Label(self.table_canvas, text="No map loaded.",
                                    bg=FRONT_BG, fg=FRONT_TEXT_MUTED, font=("Segoe UI", 10))
-        self.empty_lbl.grid(row=0, column=0, padx=10, pady=10, sticky="w")
+        self._empty_table_item = self.table_canvas.create_window(
+            10, 10, window=self.empty_lbl, anchor="nw")
+        self._bind_table_wheel(tbl_wrap)
+        self.table_canvas.bind("<Configure>", lambda _e: self._draw_table_rows())
+        self.table_canvas.bind("<Button-1>", self._table_click)
+        self.table_canvas.bind("<B1-Motion>", lambda e: self._forward_table_pointer(e, "<B1-Motion>"))
+        self.table_canvas.bind("<ButtonRelease-1>", self._release_table_pointer)
+        self.table_canvas.bind("<Motion>", self._table_motion)
+        self.table_canvas.bind("<Leave>", lambda _e: self._set_table_hover(None))
+        self.table_canvas.bind("<<TraverseIn>>", self._focus_first_table_field)
 
         self.add_row = add_row = tk.Frame(self.advanced_controls, bg=FRONT_BG)
         add_row.pack(fill="x", padx=24, pady=(0, 6))
@@ -456,6 +465,7 @@ class TimingEditorFrame(BaseToolFrame):
         self.apply_btn = _make_accent_button(foot, "Apply", self._apply)
         self.apply_btn.pack(side="right")
 
+        self._align_columns()
         self._sync_timing_mode()
 
     def _on_offset_preview_changed(self):
@@ -471,6 +481,9 @@ class TimingEditorFrame(BaseToolFrame):
             self.offset_controls.pack_forget()
             self.advanced_controls.pack(fill="x")
         else:
+            self._cancel_table_animation()
+            self._close_table_editor()
+            self._set_table_hover(None)
             self.advanced_controls.pack_forget()
             self.offset_controls.pack(fill="x", padx=24, pady=(0, 12))
         self._drag_red = None
@@ -552,7 +565,8 @@ class TimingEditorFrame(BaseToolFrame):
     def on_hidden(self):
         self._unbind_alt_menu_keys()
         self._cancel_table_animation()
-        self._cancel_table_redraw()
+        self._close_table_editor()
+        self._set_table_hover(None)
         self._stop_audio()
         for seq in ("<space>", "<Control-z>", "<Control-Z>", "<Control-y>",
                      "<Control-Y>", "<Delete>", "<Left>", "<Right>"):
@@ -619,7 +633,8 @@ class TimingEditorFrame(BaseToolFrame):
 
     def _load_map(self):
         self._cancel_table_animation()
-        self._cancel_table_redraw()
+        self._close_table_editor()
+        self._set_table_hover(None)
         folder, diffs = self.app.get_diff_files()
         src = diffs[0] if diffs else None
         key = (folder, src)
@@ -644,8 +659,12 @@ class TimingEditorFrame(BaseToolFrame):
                 pass
             self._commit_job = None
 
+        self.table_canvas.delete("timing-row")
+        self._table_display_rows.clear()
         for r in self.rows:
-            r["frame"].destroy()   # destroys all 9 child widgets with it
+            r["canvas_items"].clear()
+            self.table_canvas.delete(r["item"])
+            r["frame"].destroy()
         self.rows = []
         self._sync_resnap_default()
         self._sync_delete_button()
@@ -663,7 +682,7 @@ class TimingEditorFrame(BaseToolFrame):
         if not reds:
             self.empty_lbl.configure(
                 text="No red (timing) lines found in this map." if src else "No map loaded.")
-            self.empty_lbl.grid()
+            self._align_columns()
             self.apply_btn.configure(state="disabled")
             self._peaks = None
             self._onsets = None
@@ -673,7 +692,6 @@ class TimingEditorFrame(BaseToolFrame):
             self._redraw_timeline()
             return
 
-        self.empty_lbl.grid_remove()
         self.apply_btn.configure(state="normal")
         for tp in reds:
             self._make_row(old_time=float(tp.time), old_bl=float(tp.beat_length),
@@ -690,7 +708,7 @@ class TimingEditorFrame(BaseToolFrame):
 
         self.diff_list.refresh()
         self._align_columns()
-        self.after(60, lambda: (self._align_columns(), self._redraw_timeline()))
+        self.after(60, self._redraw_timeline)
 
         # ---- kick the waveform decode ----
         self._wave_token += 1
@@ -714,15 +732,14 @@ class TimingEditorFrame(BaseToolFrame):
     # ------------------------------------------------------------------
     def _make_row(self, old_time, old_bl, is_new, meter, sample_set,
                    sample_index, volume, effects):
-        r_idx = len(self.rows) + 1
         old_bpm = 60000.0 / old_bl if old_bl else 0.0
         row = {
             "old_time": old_time, "old_bl": old_bl,
             "base_time": old_time, "base_bpm": old_bpm,
             "is_new": is_new, "meter": meter, "sample_set": sample_set,
             "sample_index": sample_index, "volume": volume, "effects": effects,
-            "_deleted": False,   # hidden (grid_remove'd) — rows are never destroyed
-        }                        #   until _load_map, so delete undo/redo is a grid toggle
+            "_deleted": False,
+        }
         row["doff_var"] = tk.StringVar(value="0")
         row["dbpm_var"] = tk.StringVar(value="0")
         row["bl_var"] = tk.BooleanVar(value=bool(effects & 8))
@@ -732,12 +749,8 @@ class TimingEditorFrame(BaseToolFrame):
         row["ts_var"] = tk.StringVar(value=str(int(meter) if meter else 4))
 
         cbg = FRONT_BG
-        # Each row lives in its own Frame — hiding a row (delete / undo)
-        # then only reflows N frames instead of 7·N nested widgets, and the
-        # widgets inside a hidden frame get no <Configure> at all. That's
-        # what keeps delete-undo fast on a heavily-timed map.
-        rf = row["frame"] = tk.Frame(self.table_inner, bg=cbg)
-        rf.grid(row=r_idx, column=0, sticky="w")
+        # The canvas shows the row until the user opens one of its inputs.
+        rf = row["frame"] = tk.Frame(self.table_canvas, bg=cbg)
 
         row["sel_chk"] = LightCheckbox(rf, "", row["sel_var"], bg=cbg,
                                         command=self._on_selection_changed)
@@ -770,12 +783,12 @@ class TimingEditorFrame(BaseToolFrame):
         row["noff_spin"].entry.bind("<Return>", lambda _e, rr=row: self._normalize_offset(rr), add="+")
         row["ts_spin"].entry.bind("<FocusOut>", lambda _e, rr=row: self._clamp_ts(rr), add="+")
 
-        # Double-clicking any of the row's fields jumps
-        # the timeline to that red line's timestamp.
-        for w in (row["doff_spin"], row["dbpm_spin"], row["noff_spin"],
-                   row["nbpm_spin"], row["ts_spin"]):
-            ent = getattr(w, "entry", None) or w
+        for column in self.EDIT_COLS:
+            ent = row[self.ROW_COLS[column]].entry
             ent.bind("<Double-Button-1>", lambda _e, rr=row: self._jump_to_row(rr), add="+")
+            ent.bind("<Tab>", lambda _e, rr=row, c=column: self._tab_table_field(rr, c, 1))
+            ent.bind("<Shift-Tab>", lambda _e, rr=row, c=column: self._tab_table_field(rr, c, -1))
+            ent.bind("<ISO_Left_Tab>", lambda _e, rr=row, c=column: self._tab_table_field(rr, c, -1))
 
         row["doff_var"].trace_add("write", lambda *_a, rr=row: self._on_delta_changed(rr, "doff_var"))
         row["dbpm_var"].trace_add("write", lambda *_a, rr=row: self._on_delta_changed(rr, "dbpm_var"))
@@ -786,21 +799,17 @@ class TimingEditorFrame(BaseToolFrame):
 
         self._bind_table_wheel(rf)   # recurses into every child widget
         row["_hover"] = False
+        row["canvas_items"] = {}
         self._bind_row_hover(rf, row)
-        self._paint_row(row)
+        for column, name in enumerate(self.ROW_COLS):
+            widget = row[name]
+            var = widget.variable if isinstance(widget, LightCheckbox) else widget.textvariable
+            var.trace_add("write", lambda *_a, rr=row, c=column: self._update_table_cell(rr, c))
 
+        row["item"] = self.table_canvas.create_window(
+            0, 0, window=rf, anchor="nw", state="hidden")
         self.rows.append(row)
         return row
-
-    def _regrid_rows(self):
-        """Order the row frames by old offset (their timeline position), so a
-        newly added red line slots in where it belongs rather than always at
-        the bottom. `self.rows` itself stays append-only — undo/redo snapshots
-        it positionally (see `_restore_state`) — only the grid rows are moved."""
-        for i, r in enumerate(sorted(self.rows, key=lambda rr: rr["old_time"])):
-            r["frame"].grid_configure(row=i + 1)
-            if r["_deleted"]:
-                r["frame"].grid_remove()   # grid_configure re-maps it — hide it again
 
     # ---- validators / normalisers ----
     @staticmethod
@@ -841,7 +850,7 @@ class TimingEditorFrame(BaseToolFrame):
         first, last = self.table_canvas.yview()
         if not delta or (first <= 0.0 and last >= 1.0):
             return "break"
-        total = max(1, self.table_inner.winfo_reqheight())
+        total = self._table_content_height
         current = first * total
         target = getattr(self, "_table_scroll_target", None)
         if target is None:
@@ -849,8 +858,11 @@ class TimingEditorFrame(BaseToolFrame):
         # Preserve high-resolution wheel deltas and accumulate rapid notches
         # against the destination, rather than losing them between frames.
         limit = max(0.0, total * (1.0 - (last - first)))
-        self._table_scroll_target = max(0.0, min(limit, target - delta * 48.0))
+        target = max(0.0, min(limit, target - delta * 48.0))
+        self._table_scroll_target = target
         if getattr(self, "_table_anim_job", None) is None:
+            if target == current:
+                return "break"
             self._table_anim_wall = time.monotonic()
             self._table_anim_job = self.after(16, self._animate_table_scroll)
         return "break"
@@ -860,20 +872,25 @@ class TimingEditorFrame(BaseToolFrame):
         target = self._table_scroll_target
         if target is None:
             return
-        total = max(1, self.table_inner.winfo_reqheight())
-        current = self.table_canvas.yview()[0] * total
+        total = self._table_content_height
+        first, last = self.table_canvas.yview()
+        current = first * total
+        # The table may have shrunk since the wheel event queued this target.
+        target = min(target, total * (1.0 - (last - first)))
         now = time.monotonic()
         dt = max(0.0, now - self._table_anim_wall)
         self._table_anim_wall = now
         remaining = target - current
         done = abs(remaining) <= 1.0
-        position = target if done else current + remaining * (1.0 - math.exp(-dt / 0.045))
-        self.table_canvas.yview_moveto(position / total)
+        # Canvas positions are whole pixels. Give every frame a visible step
+        # until the remaining fractional distance is small enough to settle.
+        step = max(1.0, abs(remaining) * (1.0 - math.exp(-dt / 0.045)))
+        position = target if done else current + math.copysign(step, remaining)
+        self._move_table_view(self.table_canvas.yview_moveto, position / total)
         if done:
             self._table_scroll_target = None
         else:
             self._table_anim_job = self.after(16, self._animate_table_scroll)
-        self._flush_table_redraw()
 
     def _table_yview(self, *args):
         """Scrollbar drags take over immediately from a wheel animation."""
@@ -881,92 +898,198 @@ class TimingEditorFrame(BaseToolFrame):
         if args[0] == "scroll" and args[2] == "units":
             # Canvas units are now single pixels; keep scrollbar arrows useful.
             args = ("scroll", int(args[1]) * 24, "units")
-        self.table_canvas.yview(*args)
-        self._flush_table_redraw()
+        self._move_table_view(self.table_canvas.yview, *args)
 
-    def _flush_table_redraw(self):
-        """Coalesce scroll requests into one repaint after widget placement.
+    def _move_table_view(self, move, *args):
+        self._close_table_editor()
+        self._set_table_hover(None)
+        move(*args)
+        self._draw_table_rows()
 
-        Native Entry windows inside a canvas need a Windows paint pass as
-        well as Tk's idle layout pass. Do not use update(): it dispatches
-        wheel, edit and timer callbacks recursively in the middle of a frame.
-        """
-        self._table_scrolling = True
-        job = getattr(self, "_table_scroll_settle_job", None)
-        if job is not None:
-            self.after_cancel(job)
-        self._table_scroll_settle_job = self.after(120, self._end_table_scroll)
+    def _close_table_editor(self):
+        row = self._table_edit_row
+        if row is None:
+            return
+        self._table_edit_row = None
+        self._table_mouse_entry = None
+        if self.focus_get() in (row[self.ROW_COLS[c]].entry for c in self.EDIT_COLS):
+            self.table_canvas.focus_set()
+        self.table_canvas.itemconfigure(row["item"], state="hidden")
 
-        if getattr(self, "_table_redraw_job", None) is None:
-            self._table_redraw_job = self.after_idle(self._redraw_table_viewports)
+    def _table_row_at(self, y):
+        rows = self._table_display_rows
+        i = bisect_right(rows, y, key=lambda item: item[0]) - 1
+        return rows[i][1] if i >= 0 and y < self._table_content_height else None
 
-    def _redraw_table_viewports(self):
-        # Keep the job marked pending during idle layout, which can itself
-        # trigger Configure callbacks. Only the visible viewports are painted;
-        # no row widgets are rebuilt and offscreen rows are clipped by Windows.
-        try:
-            self.table_canvas.update_idletasks()
-            if sys.platform == "win32":
-                redraw = getattr(self, "_table_native_redraw", None)
-                if redraw is None:
-                    import ctypes
-                    from ctypes import wintypes
-                    redraw = ctypes.WinDLL("user32").RedrawWindow
-                    redraw.argtypes = (wintypes.HWND, ctypes.c_void_p,
-                                       wintypes.HRGN, wintypes.UINT)
-                    redraw.restype = wintypes.BOOL
-                    self._table_native_redraw = redraw
-                # INVALIDATE | ERASE | ALLCHILDREN | UPDATENOW: repaint the
-                # canvas and its native children without pumping input/timers.
-                for canvas in (self.table_canvas, getattr(self, "hdr_canvas", None)):
-                    if canvas is not None and canvas.winfo_ismapped():
-                        redraw(canvas.winfo_id(), None, None, 0x0185)
-        except tk.TclError:
-            pass  # The tab/window may have been destroyed during idle layout.
-        finally:
-            self._table_redraw_job = None
+    def _table_cell_geometry(self, row, column):
+        widget = row[self.ROW_COLS[column]]
+        x, _, width, _ = self.hdr_frame.grid_bbox(column, 0)
+        w = widget.winfo_reqwidth()
+        y = self._table_display_rows[row["table_index"]][0]
+        return x + (width - w) // 2, y + row["frame"].winfo_reqheight() // 2, w
 
-    def _cancel_table_redraw(self):
-        for name in ("_table_redraw_job", "_table_scroll_settle_job"):
-            job = getattr(self, name, None)
-            if job is not None:
-                self.after_cancel(job)
-            setattr(self, name, None)
-        self._table_scrolling = False
-
-    def _end_table_scroll(self):
-        self._table_scroll_settle_job = None
-        self._table_scrolling = False
-        # Reconcile the row actually under the pointer now that the burst of
-        # scroll-time <Enter>/<Leave> events was ignored.
-        try:
-            w = self.winfo_containing(*self.winfo_pointerxy())
-        except tk.TclError:
-            w = None
-        for row in self.rows:
-            f = row.get("frame")
-            if f is None or row["_deleted"]:
+    def _table_click(self, event):
+        self._table_mouse_entry = None
+        self._cancel_table_animation()
+        x, y = self.table_canvas.canvasx(event.x), self.table_canvas.canvasy(event.y)
+        row = self._table_row_at(y)
+        if row is None:
+            return
+        for column, name in enumerate(self.ROW_COLS):
+            widget = row[name]
+            left, cy, width = self._table_cell_geometry(row, column)
+            if not (left <= x < left + width and abs(y - cy) < widget.winfo_reqheight() / 2):
                 continue
-            inside, cur = False, w
-            while cur is not None:
-                if cur is f:
-                    inside = True
-                    break
-                cur = getattr(cur, "master", None)
-            if row.get("_hover") != inside:
-                row["_hover"] = inside
-                self._paint_row(row)
+            if isinstance(widget, LightCheckbox):
+                widget._toggle()
+            elif left + width - 22 <= x < left + width - 10 and abs(y - cy) < 8:
+                widget._step(1 if y < cy else -1)
+            else:
+                self._table_mouse_entry = self._open_table_field(row, column)
+                self._forward_table_pointer(event, "<Button-1>")
+            return "break"
+
+    def _forward_table_pointer(self, event, sequence):
+        entry = self._table_mouse_entry
+        if entry is not None:
+            root_x = self.table_canvas.winfo_rootx() + event.x
+            root_y = self.table_canvas.winfo_rooty() + event.y
+            entry.event_generate(sequence, x=root_x - entry.winfo_rootx(),
+                                 y=root_y - entry.winfo_rooty(), rootx=root_x, rooty=root_y,
+                                 state=event.state, time=event.time)
+            return "break"
+
+    def _release_table_pointer(self, event):
+        result = self._forward_table_pointer(event, "<ButtonRelease-1>")
+        self._table_mouse_entry = None
+        return result
+
+    def _open_table_field(self, row, column, *, traverse=False):
+        canvas = self.table_canvas
+        self._cancel_table_animation()
+        if traverse:
+            self._reveal_table_field(row, column)
+        if self._table_edit_row is not row:
+            self._close_table_editor()
+            self._table_edit_row = row
+            self._paint_row(row)
+            canvas.itemconfigure(row["item"], state="normal")
+            # Place the input before forwarding the click or transferring focus.
+            canvas.update_idletasks()
+        entry = row[self.ROW_COLS[column]].entry
+        entry.focus_set()
+        if traverse:
+            entry.selection_range(0, "end")
+        return entry
+
+    def _reveal_table_field(self, row, column):
+        canvas = self.table_canvas
+        left, cy, width = self._table_cell_geometry(row, column)
+        for start, size, origin, viewport, content, move in (
+            (left, width, canvas.canvasx(0), canvas.winfo_width(),
+             self._table_content_width, canvas.xview_moveto),
+            (cy - LightSpinner.BOX_H // 2, LightSpinner.BOX_H, canvas.canvasy(0),
+             canvas.winfo_height(), self._table_content_height, canvas.yview_moveto),
+        ):
+            target = min(start, max(origin, start + size - viewport))
+            if target != origin:
+                self._close_table_editor()
+                move(target / content)
+        self.hdr_canvas.xview_moveto(canvas.xview()[0])
+        self._draw_table_rows()
+
+    def _focus_first_table_field(self, _event):
+        row = self._table_row_at(self.table_canvas.canvasy(0))
+        if row is not None:
+            self._open_table_field(row, self.EDIT_COLS[0], traverse=True)
+
+    def _tab_table_field(self, row, column, direction):
+        columns = self.EDIT_COLS
+        i, c = divmod(row["table_index"] * len(columns) + columns.index(column) + direction,
+                      len(columns))
+        if 0 <= i < len(self._table_display_rows):
+            self._open_table_field(self._table_display_rows[i][1], columns[c], traverse=True)
+        else:
+            self._close_table_editor()
+            canvas = self.table_canvas
+            target = canvas.tk_focusNext() if direction > 0 else canvas.tk_focusPrev()
+            if target is not None:
+                target.event_generate("<<TraverseIn>>")
+                target.focus_set()
+        return "break"
+
+    def _draw_table_rows(self):
+        """Keep the canvas rows in place when wheel or scrollbar motion ends."""
+        rows = self._table_display_rows
+        canvas = self.table_canvas
+        top = canvas.canvasy(0)
+        bottom = top + canvas.winfo_height()
+        first = max(0, bisect_right(rows, top, key=lambda item: item[0]) - 1)
+        for i in range(first, len(rows)):
+            y, row = rows[i]
+            if y >= bottom:
+                break
+            if not row["canvas_items"]:
+                self._draw_table_row(y, row)
+
+    def _draw_table_row(self, y, row):
+        canvas = self.table_canvas
+        tag = "timing-row"
+        frame = row["frame"]
+        items = row["canvas_items"]
+        items["bg"] = canvas.create_rectangle(0, y, frame.winfo_reqwidth(),
+                                              y + frame.winfo_reqheight(), fill=self._row_bg(row),
+                                              outline="", tags=tag)
+        for column, key in enumerate(self.ROW_COLS):
+            widget = row[key]
+            left, cy, width = self._table_cell_geometry(row, column)
+            if isinstance(widget, LightCheckbox):
+                items[column] = canvas.create_image(left, cy, anchor="w", tags=tag)
+            else:
+                items[column] = self._draw_table_spinner(widget, left, cy, width, tag)
+            self._update_table_cell(row, column)
+
+    def _draw_table_spinner(self, spinner, left, cy, width, tag):
+        canvas = self.table_canvas
+        top = cy - spinner.BOX_H // 2
+        right = left + width
+        _draw_rounded_rect(canvas, left + 1, top + 1, right - 1,
+                           top + spinner.BOX_H - 1, spinner.RADIUS, fill=spinner.bg,
+                           outline=FRONT_BORDER, width=1.5, tags=tag)
+        cx = right - 16
+        canvas.create_polygon(cx - 5, cy - 1, cx, cy - 7, cx + 5, cy - 1,
+                              fill=FRONT_TEXT_MUTED, outline="", tags=tag)
+        canvas.create_polygon(cx - 4.5, cy + 2, cx + 4.5, cy + 2, cx, cy + 7,
+                              fill=FRONT_TEXT_MUTED, outline="", tags=tag)
+        return canvas.create_text(left + 12, cy, anchor="w", font=self._table_font,
+                                  fill=FRONT_TEXT, tags=tag)
+
+    def _update_table_cell(self, row, column):
+        item = row["canvas_items"].get(column)
+        if item is None:
+            return
+        widget = row[self.ROW_COLS[column]]
+        if isinstance(widget, LightCheckbox):
+            image = _render_checkbox_icon(widget.variable.get(), widget.enabled,
+                                          widget.SIZE, widget.accent)
+            self.table_canvas.itemconfigure(item, image=image)
+        else:
+            width = widget.winfo_reqwidth()
+            text = widget.textvariable.get()[:width]
+            while text and self._table_font.measure(text) > width - 34:
+                text = text[:-1]
+            self.table_canvas.itemconfigure(item, text=text)
 
     def _align_columns(self):
         """Each row is its own Frame with its own 7-column grid; keep those
         columns lined up with each other and with the frozen header by
         pushing the widest measured width per column onto every row frame +
         the header frame as a `minsize`."""
+        self.update_idletasks()
         if not self.rows:
+            self._layout_table_rows()
             return
         ref = next((r["frame"] for r in self.rows if not r["_deleted"]), self.rows[0]["frame"])
-        self.hdr_frame.update_idletasks()
-        ref.update_idletasks()
         for cidx in range(self.TABLE_COLS):
             w = 0
             for fr in (self.hdr_frame, ref):
@@ -977,8 +1100,8 @@ class TimingEditorFrame(BaseToolFrame):
                 self.hdr_frame.grid_columnconfigure(cidx, minsize=w)
                 for r in self.rows:
                     r["frame"].grid_columnconfigure(cidx, minsize=w)
-        self.table_inner.update_idletasks()   # so _sync_scrollregions sees settled reqwidth
-        self._sync_scrollregions()
+        self.update_idletasks()
+        self._layout_table_rows()
 
     def _draw_table_resize_handle(self, event):
         handle = self.table_resize_handle
@@ -1018,34 +1141,41 @@ class TimingEditorFrame(BaseToolFrame):
         self._table_resize_guide.place_forget()
         self.table_canvas.configure(height=height)
 
-    def _sync_scrollregions(self):
-        """Pin both canvases to the SAME scroll width so an equal xview
-        fraction is an equal pixel offset — that's what keeps the frozen
-        header's columns lined up with the body's while scrolled sideways.
+    def _layout_table_rows(self):
+        """Lay out canvas windows after adding, hiding, or measuring rows."""
+        self._cancel_table_animation()
+        self._close_table_editor()
+        self._set_table_hover(None)
+        canvas = self.table_canvas
+        tot_w = self.hdr_frame.winfo_reqwidth()
+        table_h = 0
+        canvas.delete("timing-row")
+        self._table_display_rows.clear()
+        # The canvas follows timeline order. Undo snapshots use creation order.
+        for row in sorted(self.rows, key=lambda r: r["old_time"]):
+            row["canvas_items"].clear()
+            if row["_deleted"]:
+                continue
+            frame = row["frame"]
+            canvas.coords(row["item"], 0, table_h)
+            row["table_index"] = len(self._table_display_rows)
+            self._table_display_rows.append((table_h, row))
+            table_h += frame.winfo_reqheight()
+            tot_w = max(tot_w, frame.winfo_reqwidth())
 
-        No update_idletasks() here on purpose: it's called from
-        table_inner's own <Configure> (layout already settled) and from
-        _align_columns (which does its own) — forcing a full relayout of a
-        40-row table here made delete-undo ~100ms.
+        canvas.itemconfigure(self._empty_table_item, state="hidden" if table_h else "normal")
+        if not table_h:
+            tot_w = max(tot_w, self.empty_lbl.winfo_reqwidth() + 20)
+            table_h = self.empty_lbl.winfo_reqheight() + 20
 
-        Memoised on the measured geometry: Tk also fires <Configure> on
-        table_inner / hdr_frame every time the canvas *scrolls* them (a
-        position change, not a size change), and re-running the
-        configure(scrollregion=...) / configure(height=...) calls on every
-        scroll tick made the table visibly tear/smear as it scrolled. When
-        nothing that actually feeds these calls has changed, this is now a
-        no-op — the one xview sync that vertical scrolling doesn't need is
-        already done directly by _table_xview during a horizontal drag."""
-        tot_w = max(self.table_inner.winfo_reqwidth(), self.hdr_frame.winfo_reqwidth())
-        table_h = self.table_inner.winfo_reqheight()
+        # Equal scroll widths keep the header aligned during horizontal moves.
         hh = self.hdr_frame.winfo_reqheight()
-        geom = (tot_w, table_h, hh)
-        if geom == getattr(self, "_scroll_geom", None):
-            return
-        self._scroll_geom = geom
-        self.table_canvas.configure(scrollregion=(0, 0, tot_w, table_h))
+        self._table_content_width = tot_w
+        self._table_content_height = table_h
+        canvas.configure(scrollregion=(0, 0, tot_w, table_h))
         self.hdr_canvas.configure(scrollregion=(0, 0, tot_w, hh), height=hh)
-        self.hdr_canvas.xview_moveto(self.table_canvas.xview()[0])
+        self.hdr_canvas.xview_moveto(canvas.xview()[0])
+        self._draw_table_rows()
 
     def _normalize_offset(self, row):
         """On focus-out / Return, redisplay the Offset field in canonical
@@ -1093,6 +1223,16 @@ class TimingEditorFrame(BaseToolFrame):
         """Parse an offset field — an mm:ss:mmm timestamp (the canonical
         display form now, leading '-' honoured) or a plain ms number."""
         return _parse_ms_timestamp(var.get())
+
+    def _row_beat_length(self, row):
+        bpm = self._f(row["nbpm_var"])
+        if bpm is None or not math.isfinite(bpm) or bpm <= 0:
+            return None
+        # The displayed BPM is rounded. Keep the source timing until it is edited.
+        old_bl = row["old_bl"]
+        if old_bl and bpm == float(self._fmt_bpm(60000.0 / old_bl)):
+            return old_bl
+        return 60000.0 / bpm
 
     def _sync_new_from_delta(self, row):
         doff = self._f(row["doff_var"])
@@ -1171,19 +1311,15 @@ class TimingEditorFrame(BaseToolFrame):
     def _sync_resnap_default(self):
         """Default to moving notes only for a uniform offset-only edit.
 
-        Compare actual edited values against the loaded timing, rather than
-        the rounded delta fields. The displayed BPM has three decimals, so
-        its unchanged representation must count as no BPM edit.
+        Compare the preview values against the loaded timing.
         """
         rows = self._visible_rows()
         uniform = bool(rows)
         offset = None
         for row in rows:
             nt = self._f_off(row["noff_var"])
-            nb = self._f(row["nbpm_var"])
-            if (nt is None or nb is None or not math.isfinite(nt)
-                    or not math.isfinite(nb) or nb <= 0
-                    or nb != float(self._fmt_bpm(60000.0 / row["old_bl"]))):
+            if (nt is None or not math.isfinite(nt)
+                    or self._row_beat_length(row) != row["old_bl"]):
                 uniform = False
                 break
             delta = nt - row["old_time"]
@@ -1224,16 +1360,6 @@ class TimingEditorFrame(BaseToolFrame):
     def _visible_rows(self):
         return [r for r in self.rows if not r["_deleted"]]
 
-    def _set_row_visible(self, row, visible):
-        """Show / hide a row's Frame — Tk collapses the empty grid slot so
-        the rows below move up, and `grid()` restores it at its original
-        position. Widgets are never destroyed, so delete undo/redo is a
-        single grid toggle per changed row."""
-        if (not row["_deleted"]) == visible:
-            return
-        row["_deleted"] = not visible
-        row["frame"].grid() if visible else row["frame"].grid_remove()
-
     def _on_selection_changed(self):
         self._sync_delete_button()
         for r in self.rows:
@@ -1254,8 +1380,13 @@ class TimingEditorFrame(BaseToolFrame):
 
     def _paint_row(self, row):
         c = self._row_bg(row)
-        f = row.get("frame")
-        if f is None or str(f.cget("bg")) == c:
+        item = row.get("canvas_items", {}).get("bg")
+        if item is not None:
+            self.table_canvas.itemconfigure(item, fill=c)
+        if self._table_edit_row is not row:
+            return
+        f = row["frame"]
+        if str(f.cget("bg")) == c:
             return
         # Tint the row frame + the widgets' own frames / canvases (cheap
         # `configure` only — never their `_redraw`, since a mouse gliding
@@ -1280,30 +1411,29 @@ class TimingEditorFrame(BaseToolFrame):
             pass
 
     def _bind_row_hover(self, widget, row):
-        widget.bind("<Enter>", lambda _e, rr=row: self._row_hover(rr, True), add="+")
-        widget.bind("<Leave>", lambda _e, rr=row: self._row_hover(rr, False), add="+")
+        widget.bind("<Enter>", lambda _e, rr=row: self._set_table_hover(rr), add="+")
+        widget.bind("<Leave>", lambda _e, rr=row: self.after(15, self._maybe_unhover, rr), add="+")
         for child in widget.winfo_children():
             self._bind_row_hover(child, row)
 
-    def _row_hover(self, row, entering):
-        # While the table is actively scrolling, rows slide past the
-        # stationary pointer and fire a burst of <Enter>/<Leave>; repainting
-        # ~30 sub-widgets per crossed row mid-scroll fights the scroll blit
-        # and adds to the tearing. Skip hover tinting until scrolling stops.
-        if getattr(self, "_table_scrolling", False):
+    def _table_motion(self, event):
+        if self._table_anim_job is None:
+            self._set_table_hover(self._table_row_at(self.table_canvas.canvasy(event.y)))
+
+    def _set_table_hover(self, row):
+        previous = self._table_hover_row
+        if previous is row:
             return
-        if entering:
-            if not row.get("_hover"):
-                row["_hover"] = True
-                self._paint_row(row)
-        else:
-            # <Leave> also fires when the pointer just crosses between two
-            # of the row's own widgets — only clear once it has genuinely
-            # left the row frame's subtree.
-            self.after(15, lambda: self._maybe_unhover(row))
+        self._table_hover_row = row
+        if previous is not None:
+            previous["_hover"] = False
+            self._paint_row(previous)
+        if row is not None:
+            row["_hover"] = True
+            self._paint_row(row)
 
     def _maybe_unhover(self, row):
-        if not row.get("_hover") or row["_deleted"]:
+        if self._table_hover_row is not row or row["_deleted"]:
             return
         f = row.get("frame")
         try:
@@ -1314,8 +1444,7 @@ class TimingEditorFrame(BaseToolFrame):
             if w is f:
                 return
             w = getattr(w, "master", None)
-        row["_hover"] = False
-        self._paint_row(row)
+        self._set_table_hover(None)
 
     def _sync_delete_button(self):
         btn = getattr(self, "del_sel_btn", None)
@@ -1343,10 +1472,10 @@ class TimingEditorFrame(BaseToolFrame):
         self._flush_commit()
         for r in sel:
             r["sel_var"].set(False)
-            self._set_row_visible(r, False)
+            r["_deleted"] = True
         self._sync_resnap_default()
         self._sync_delete_button()
-        self._sync_scrollregions()
+        self._layout_table_rows()
         self._commit_state()
         self._redraw_timeline()
 
@@ -1370,7 +1499,6 @@ class TimingEditorFrame(BaseToolFrame):
         new_row = self._make_row(old_time=t, old_bl=src_bl, is_new=True, meter=meter,
                                   sample_set=s_set, sample_index=s_idx, volume=vol, effects=0)
         self._sync_resnap_default()
-        self._regrid_rows()
         # Select just the new row so it's easy to spot in the panel (Sel isn't
         # part of undo history, so this doesn't affect the commit below).
         for r in self.rows:
@@ -1531,15 +1659,14 @@ class TimingEditorFrame(BaseToolFrame):
                             row["bl_var"].set(blv)
                     else:
                         deleted = True   # this row was added after the snapshot
-                    self._set_row_visible(row, not deleted)
+                    row["_deleted"] = deleted
             finally:
                 self._updating = False
         finally:
             self._restoring = False
 
-        self.empty_lbl.grid_remove() if self._visible_rows() else self.empty_lbl.grid()
         self._sync_resnap_default()
-        self._sync_scrollregions()
+        self._layout_table_rows()
         self._sync_delete_button()
         for r in self.rows:
             r["_hover"] = False
@@ -1624,10 +1751,10 @@ class TimingEditorFrame(BaseToolFrame):
             if r is exclude or (r["_deleted"] if advanced else r["is_new"]):
                 continue
             t = self._f_off(r["noff_var"]) if advanced else r["old_time"] + delta
-            bpm = self._f(r["nbpm_var"]) if advanced else 60000.0 / r["old_bl"]
-            if t is None or not bpm or bpm <= 0:
+            bl = self._row_beat_length(r) if advanced else r["old_bl"]
+            if t is None or bl is None or not math.isfinite(bl) or bl <= 0:
                 continue
-            res.append({"t": t, "bl": 60000.0 / bpm, "row": r})
+            res.append({"t": t, "bl": bl, "row": r})
         res.sort(key=lambda d: d["t"])
         return res
 
@@ -1747,7 +1874,7 @@ class TimingEditorFrame(BaseToolFrame):
             dash = () if not r["row"]["bl_var"].get() else (5, 3)
             c.create_line(x, 0, x, H, fill="#e8462e", width=2, dash=dash, tags="scroll")
             c.create_text(x + 3, 3, anchor="nw", fill="#e8462e", font=("Segoe UI", 8, "bold"),
-                           text=(f"{_fmt_ms_timestamp(r['t'])}\n{60000.0 / r['bl']:.1f} BPM"
+                           text=(f"{_fmt_ms_timestamp(r['t'])}\n{self._fmt_bpm(60000.0 / r['bl'])} BPM"
                                  f"\n{max(1, self._row_meter(r['row']))}/4"),
                            tags="scroll")
 
@@ -2219,7 +2346,6 @@ class TimingEditorFrame(BaseToolFrame):
         if event.widget is self:
             self._unbind_alt_menu_keys()
             self._cancel_table_animation()
-            self._cancel_table_redraw()
             self._stop_audio()
             self._rate_audio_cache.clear()
 
@@ -2457,14 +2583,11 @@ class TimingEditorFrame(BaseToolFrame):
         self._scroll_row_to_top(gov["row"])
 
     def _scroll_row_to_top(self, row):
-        w = row.get("frame")
-        if w is None or row["_deleted"]:
+        if row["_deleted"]:
             return
         self._cancel_table_animation()
-        self.table_inner.update_idletasks()
-        total = max(1, self.table_inner.winfo_height())
-        self.table_canvas.yview_moveto(max(0.0, min(1.0, w.winfo_y() / total)))
-        self._flush_table_redraw()
+        _, y = self.table_canvas.coords(row["item"])
+        self._move_table_view(self.table_canvas.yview_moveto, y / self._table_content_height)
 
     def _jump_to_row(self, row):
         """Double-click a row's Old offset → bring that red line onto the
@@ -2521,11 +2644,10 @@ class TimingEditorFrame(BaseToolFrame):
 
     # ---- horizontal scrollbars ----
     def _table_xview(self, *args):
-        self.table_canvas.xview(*args)
+        self._move_table_view(self.table_canvas.xview, *args)
         # match by pixel (same scrollregion width) rather than by forwarding
         # the same fraction to a canvas of a slightly different content width
         self.hdr_canvas.xview_moveto(self.table_canvas.xview()[0])
-        self._flush_table_redraw()
 
     def _seek_scroll(self, *args):
         total = max(1.0, self._total_ms())
@@ -2578,17 +2700,15 @@ class TimingEditorFrame(BaseToolFrame):
         segments = []
         for r in sorted(self._visible_rows(), key=lambda rr: self._f_off(rr["noff_var"]) or 0.0):
             nt = self._f_off(r["noff_var"])
-            nb = self._f(r["nbpm_var"])
-            if nt is None or nb is None or nb <= 0:
+            bl = self._row_beat_length(r)
+            if nt is None or bl is None:
                 _show_alert(self, "Invalid value",
                             "Every row needs a valid Offset and a positive BPM.")
                 return
             segments.append({
                 "old_time": None if r["is_new"] else r["old_time"],
                 "old_beat_length": None if r["is_new"] else r["old_bl"],
-                "new_time": nt, "new_beat_length": (
-                    r["old_bl"] if nb == float(self._fmt_bpm(60000.0 / r["old_bl"]))
-                    else 60000.0 / nb),
+                "new_time": nt, "new_beat_length": bl,
                 "omit_barline": bool(r["bl_var"].get()), "is_new": r["is_new"],
                 "meter": self._row_meter(r), "sample_set": r["sample_set"],
                 "sample_index": r["sample_index"], "volume": r["volume"],

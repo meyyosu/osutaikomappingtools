@@ -295,14 +295,11 @@ def _ask_mpv_required_choice(parent) -> str:
 
 
 
-def _ask_waifu2x_required_choice(parent) -> str:
-    """Shown when BG Settings' "Upscale BG" is used but
-    waifu2x-ncnn-vulkan isn't resolvable (see `logic.waifu2x_available`).
-    Returns "install" or "cancel"."""
+def _ask_realesrgan_required_choice(parent) -> str:
+    """Offer to install Real-ESRGAN when an enlargement needs it."""
     return _ask_choice_dialog(
-        parent, "waifu2x required",
-        "Upscaling the background needs waifu2x-ncnn-vulkan, which wasn't found on this "
-        "system.",
+        parent, "Real-ESRGAN required",
+        "Install Real-ESRGAN to enlarge this background. It requires a Vulkan-compatible GPU.",
         [("Install automatically", "install"), ("Cancel", "cancel")])
 
 

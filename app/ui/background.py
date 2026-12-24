@@ -11,7 +11,7 @@ from .base import (
 )
 from .dialogs import (
     _ask_choice_dialog,
-    _ask_waifu2x_required_choice,
+    _ask_realesrgan_required_choice,
     _confirm_partial_diff_apply,
     _show_alert,
 )
@@ -80,7 +80,7 @@ class BgOffsetShifterFrame(BaseToolFrame):
         self.upscale_bg_var = tk.BooleanVar(value=False)
         LightCheckbox(upscale_row, "Upscale BG", self.upscale_bg_var,
                       command=self._on_upscale_toggled, bg=FRONT_BG).pack(side="left")
-        _upscale_info = InfoIcon(upscale_row, "Upscale the BG using waifu2x")
+        _upscale_info = InfoIcon(upscale_row, "Enlarge the background with Real-ESRGAN.")
         _upscale_info.configure(bg=FRONT_BG)
         _upscale_info.pack(side="left", padx=(4, 0))
         self.upscale_config_btn = _make_ghost_button(upscale_row, "Configure",
@@ -94,7 +94,7 @@ class BgOffsetShifterFrame(BaseToolFrame):
                       command=self._on_downscale_toggled, bg=FRONT_BG).pack(side="left")
         _downscale_info = InfoIcon(
             downscale_row,
-            "Make the oversized BG image fit RC dimension",
+            "Fit an oversized background within 2560 × 1440 for RC compliance.",
         )
         _downscale_info.configure(bg=FRONT_BG)
         _downscale_info.pack(side="left", padx=(4, 0))
@@ -270,7 +270,7 @@ class BgOffsetShifterFrame(BaseToolFrame):
             existing.lift()
             existing.focus_force()
             return
-        self._upscale_cfg_win = Waifu2xConfigWindow(self, self.app)
+        self._upscale_cfg_win = BgUpscaleConfigWindow(self, self.app)
 
     def _choose_bg_output(self, folder, source, output):
         """Resolve a conversion collision before any image is changed."""
@@ -312,12 +312,16 @@ class BgOffsetShifterFrame(BaseToolFrame):
             _show_alert(self, "Invalid value", "Offset must be a number.")
             return
         convert_jpg = self.convert_jpg_var.get()
-        upscale_cfg = dict(self.app.waifu2x_config) if self.upscale_bg_var.get() else None
+        upscale_cfg = dict(self.app.bg_upscale_config) if self.upscale_bg_var.get() else None
         upscale_output, overwrite_upscale = None, False
         jpg_filename, overwrite_jpg = None, False
         try:
-            if convert_jpg and bg.lower().endswith(".png"):
-                # Only warn about unchecked diffs that actually use this PNG.
+            upscale_destination = bg
+            if upscale_cfg is not None:
+                upscale_destination = os.path.splitext(bg)[0] + "." + upscale_cfg["format"]
+            renaming_bg = os.path.normcase(upscale_destination) != os.path.normcase(bg)
+            if renaming_bg or (convert_jpg and upscale_destination.lower().endswith(".png")):
+                # Only warn about unchecked diffs that reference this image.
                 source = os.path.normcase(os.path.abspath(os.path.join(folder, bg)))
                 unchecked = []
                 for label, var in self.diff_list.vars.items():
@@ -332,8 +336,7 @@ class BgOffsetShifterFrame(BaseToolFrame):
 
             conversion_source = bg
             if upscale_cfg is not None:
-                ext = ".png" if str(upscale_cfg.get("format")).lower() == "png" else ".jpg"
-                choice = self._choose_bg_output(folder, bg, os.path.splitext(bg)[0] + ext)
+                choice = self._choose_bg_output(folder, bg, upscale_destination)
                 if choice is None:
                     return
                 upscale_output, overwrite_upscale = choice
@@ -348,7 +351,7 @@ class BgOffsetShifterFrame(BaseToolFrame):
             _show_alert(self, "Error", str(e))
             return
 
-        if self.upscale_bg_var.get():
+        if upscale_cfg is not None:
             self._apply_with_upscale(folder, targets, bg, offset, convert_jpg,
                                      upscale_cfg, upscale_output, overwrite_upscale,
                                      jpg_filename, overwrite_jpg)
@@ -370,47 +373,46 @@ class BgOffsetShifterFrame(BaseToolFrame):
     def _apply_with_upscale(self, folder, targets, bg, offset, convert_jpg,
                             cfg, output_filename, overwrite_output, jpg_filename, overwrite_jpg):
         install_first = False
-        if not logic.waifu2x_available():
-            choice = _ask_waifu2x_required_choice(self)
-            if choice == "cancel":
+        if not logic.realesrgan_available():
+            try:
+                install_first = logic.bg_needs_realesrgan(folder, bg, cfg["scale"])
+            except Exception as e:
+                _show_alert(self, "Error", str(e))
                 return
-            install_first = True  # only "install" remains as a non-cancel choice
+            if install_first and _ask_realesrgan_required_choice(self) != "install":
+                return
+
+        upscale_message = "Upscaling BG..."
 
         def work(cancel_event):
             if install_first:
-                logic.install_waifu2x_bundled()
+                logic.install_realesrgan_bundled()
                 if cancel_event.is_set():
                     return None
-                self.after(0, lambda: self.notify_done("waifu2x installed — continuing."))
-            upscaled = logic.upscale_bg_image(folder, bg, cfg.get("model"), cfg.get("scale"),
-                                               cfg.get("format"), cfg.get("denoise"),
+                logic.report_job_status(upscale_message)
+            upscaled = logic.upscale_bg_image(folder, bg, cfg["model"], cfg["scale"], cfg["format"],
                                                output_filename, overwrite_output)
-            if cancel_event.is_set():
-                return None
             return logic.apply_bg_offset(folder, targets, upscaled, offset, convert_jpg,
                                           jpg_filename, overwrite_jpg)
 
         def on_success(result):
             if result is None:
                 return
-            self.notify_done(f"Background upscaled and updated ({result}) and applied to "
+            self.notify_done(f"Background updated ({result}) and applied to "
                               f"{len(targets)} difficulty file(s).")
             self.refresh()
 
         def on_error(err_msg):
             _show_alert(self, "Error", err_msg)
 
-        busy_msg = ("Installing waifu2x (may take a few minutes)... Please wait..."
-                     if install_first else "Upscaling background with waifu2x... Please wait...")
+        busy_msg = "Installing Real-ESRGAN... Please wait..." if install_first else upscale_message
         self.app.run_cancellable_job(busy_msg, work, on_success=on_success, on_error=on_error,
                                       cancelled_toast="Upscale Cancelled!")
 
     def _apply_with_downscale(self, folder, targets, bg, offset, convert_jpg,
                               jpg_filename, overwrite_jpg):
-        def work(cancel_event):
+        def work(_cancel_event):
             downscaled, changed = logic.downscale_bg_image(folder, bg)
-            if cancel_event.is_set():
-                return None
             final_name = logic.apply_bg_offset(folder, targets, downscaled, offset, convert_jpg,
                                                jpg_filename, overwrite_jpg)
             return final_name, changed
@@ -430,7 +432,7 @@ class BgOffsetShifterFrame(BaseToolFrame):
             _show_alert(self, "Error", err_msg)
 
         self.app.run_cancellable_job(
-            "Downscaling background... Please wait...", work,
+            "Downscaling BG...", work,
             on_success=on_success, on_error=on_error,
             cancelled_toast="Downscale Cancelled!",
         )
@@ -561,13 +563,8 @@ class PreviewWindow(tk.Toplevel):
 
 
 
-class Waifu2xConfigWindow(tk.Toplevel):
-    """The "Configure" menu behind BG Settings' "Upscale BG" option — four
-    LightDropdowns (Model / Scale / Format / Denoise) for the
-    waifu2x-ncnn-vulkan upscale. Save writes the choices back through
-    App.save_waifu2x_settings (persisted to
-    .osu_taiko_helper_waifu2x.json). Modal + dedup-guarded, same as every
-    other Toplevel-spawning button in the app."""
+class BgUpscaleConfigWindow(tk.Toplevel):
+    """Configure the background model, scale, and output format."""
 
     def __init__(self, parent_frame, app):
         super().__init__(parent_frame)
@@ -575,17 +572,17 @@ class Waifu2xConfigWindow(tk.Toplevel):
         # created, otherwise Windows briefly maps an empty default-sized
         # Toplevel before it jumps to the configured position.
         self.withdraw()
+        self.transient(parent_frame.winfo_toplevel())
         self.app = app
         self.title("Upscale BG — Configure")
         self.configure(bg=FRONT_BG)
-        _position_over_window(self, parent_frame, width=400, height=372)
+        self.minsize(400, 1)
         self.resizable(False, False)
 
-        cfg = dict(app.waifu2x_config)
-        self.model_var = tk.StringVar(value=cfg.get("model", "CUnet"))
-        self.scale_var = tk.StringVar(value=cfg.get("scale", "RC compliance"))
-        self.format_var = tk.StringVar(value=cfg.get("format", "jpg"))
-        self.denoise_var = tk.StringVar(value=str(cfg.get("denoise", "0")))
+        cfg = app.bg_upscale_config
+        self.model_var = tk.StringVar(self, value=cfg["model"])
+        self.scale_var = tk.StringVar(self, value=cfg["scale"])
+        self.format_var = tk.StringVar(self, value=cfg["format"])
 
         tk.Label(self, text="Upscale BG Configuration", bg=FRONT_BG, fg=FRONT_TEXT,
                  font=("Segoe UI", 14, "bold")).pack(anchor="w", padx=20, pady=(18, 4))
@@ -602,15 +599,12 @@ class Waifu2xConfigWindow(tk.Toplevel):
                 ic.configure(bg=FRONT_BG)
                 ic.pack(side="left", padx=(6, 0))
 
-        _row("Model", self.model_var, logic.WAIFU2X_MODEL_OPTIONS,
-             "CUnet works best on anime/art.")
-        _row("Scale", self.scale_var, logic.WAIFU2X_SCALE_OPTIONS,
+        _row("Model", self.model_var, logic.REALESRGAN_MODEL_OPTIONS,
+             "Choose Anime / Art for illustrations or General / Photo for other images.")
+        _row("Scale", self.scale_var, logic.REALESRGAN_SCALE_OPTIONS,
              "RC compliance preserves aspect ratio and scales until width reaches 2560 "
-             "or height reaches 1440, whichever comes first")
-        _row("Format", self.format_var, logic.WAIFU2X_FORMAT_OPTIONS)
-        _row("Denoise", self.denoise_var, logic.WAIFU2X_DENOISE_OPTIONS,
-             "-1: disable, 0: a light pass. Higher values removes more compression "
-             "artifact and image details")
+             "or height reaches 1440, whichever comes first.")
+        _row("Format", self.format_var, logic.REALESRGAN_FORMAT_OPTIONS)
 
         btn_row = tk.Frame(self, bg=FRONT_BG)
         btn_row.pack(fill="x", padx=20, pady=(10, 18))
@@ -618,17 +612,16 @@ class Waifu2xConfigWindow(tk.Toplevel):
         _make_ghost_button(btn_row, "Cancel", self.destroy).pack(side="right", padx=(0, 8))
 
         self.bind("<Escape>", lambda _e: self.destroy())
-        self.transient(parent_frame.winfo_toplevel())
+        _position_over_window(self, parent_frame)
         self.deiconify()
         self.lift()
         self.focus_force()
         self.grab_set()
 
     def _save(self):
-        self.app.save_waifu2x_settings({
+        self.app.save_bg_upscale_settings({
             "model": self.model_var.get(),
             "scale": self.scale_var.get(),
             "format": self.format_var.get(),
-            "denoise": self.denoise_var.get(),
         })
         self.destroy()
